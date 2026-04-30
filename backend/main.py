@@ -22,7 +22,8 @@ from core.errors import (
     http_exception_handler,
     unhandled_exception_handler,
 )
-from routers import interview
+from routers import interview, transcribe
+
 
 
 # ── CORS ────────────────────────────────────────────────────
@@ -196,6 +197,7 @@ app.add_exception_handler(Exception,        unhandled_exception_handler)
 
 # ── ROUTERS ─────────────────────────────────────────────────
 app.include_router(interview.router)
+app.include_router(transcribe.router)
 
 # Future routers — uncomment as each phase is built:
 # from routers import apps, auth, generate, refine
@@ -223,15 +225,27 @@ async def root():
 @app.get("/health", tags=["Health"])
 async def health_check():
     """
-    Detailed health check including database connectivity.
-    Returns 200 if healthy, 503 if database is unreachable.
-    Used by load balancers to route traffic away from sick instances.
+    Detailed health check — database and Whisper model status.
+    Returns 200 if healthy, 503 if any critical service is down.
     """
-    db_ok = test_connection()
+    from core.database          import test_connection
+    from services.whisper_service import get_model_info
+
+    db_ok      = test_connection()
+    model_info = get_model_info()
+
     if db_ok:
-        return {"status": "healthy", "database": "connected"}
+        return {
+            "status":   "healthy",
+            "database": "connected",
+            "whisper":  model_info,
+        }
 
     return JSONResponse(
-        content    = {"status": "unhealthy", "database": "unreachable"},
-        status_code= 503
+        content={
+            "status":   "unhealthy",
+            "database": "unreachable",
+            "whisper":  model_info,
+        },
+        status_code=503
     )

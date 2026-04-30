@@ -13,6 +13,7 @@ Endpoints:
 
 import uuid
 from fastapi import APIRouter, UploadFile, File, HTTPException
+from sqlalchemy import text
 
 from core.database import SessionLocal
 from core.security import sanitize_text_input, validate_session_id
@@ -73,16 +74,16 @@ async def start_interview(audio: UploadFile = File(...)):
         InterviewResponse with session_id, transcription, and reply
     """
     try:
-        contents     = await audio.read()
+        contents      = await audio.read()
         transcription = await transcribe_audio(contents)
         text          = sanitize_text_input(transcription["text"])
 
-        print(f"[interview/start] Transcribed ({len(text)} chars): {text[:100]}")
+        confidence = transcription.get("confidence", "unknown")
+        print(f"[interview/start] Transcribed | confidence={confidence} | text={text[:100]}")
 
         result     = await run_interview_turn([], text)
         session_id = str(uuid.uuid4())
 
-        # persist session to database
         db = SessionLocal()
         db.add(InterviewSession(
             id        = session_id,
@@ -103,10 +104,14 @@ async def start_interview(audio: UploadFile = File(...)):
             "spec":        result.get("spec"),
         }
 
+    except ARIAException:
+        # let our custom errors pass through to the global handler
+        # which formats them correctly with error code + message
+        raise
+
     except Exception as e:
         import traceback; traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
-
 
 # ── ROUTE 2 — start interview via text ──────────────────────
 
@@ -170,7 +175,6 @@ async def continue_interview(session_id: str,
 
         result = await run_interview_turn(session.messages.copy(), text)
 
-        # update session in database
         db   = SessionLocal()
         sess = db.query(InterviewSession).filter(
                    InterviewSession.id == session_id).first()
@@ -189,14 +193,14 @@ async def continue_interview(session_id: str,
             "spec":        result.get("spec"),
         }
 
+    except ARIAException:
+        raise
     except HTTPException:
         raise
     except Exception as e:
         import traceback; traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
 
-
-# ── ROUTE 4 — continue interview via text ───────────────────
 
 @router.post("/continue-text/{session_id}")
 async def continue_interview_text(session_id: str,
@@ -231,12 +235,13 @@ async def continue_interview_text(session_id: str,
             "spec":        result.get("spec"),
         }
 
+    except ARIAException:
+        raise
     except HTTPException:
         raise
     except Exception as e:
         import traceback; traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
-
 
 # ── ROUTE 5 — generate app from completed interview ─────────
 

@@ -8,14 +8,22 @@ import type { InterviewResponse, GenerateResponse } from '@/app/types'
 
 async function apiFetch<T>(path: string, options: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE_URL}${path}`, options)
+
   if (!res.ok) {
     try {
       const err = await res.json()
-      throw new Error(err.message ?? `Request failed: ${res.status}`)
-    } catch {
+      // use the "message" field from ARIA's standard error shape
+      const message = err.message ?? err.detail ?? `Request failed: ${res.status}`
+      throw new Error(message)
+    } catch (parseError) {
+      // if JSON parsing itself fails, use status code
+      if (parseError instanceof Error && parseError.message !== `Request failed: ${res.status}`) {
+        throw parseError
+      }
       throw new Error(`Request failed: ${res.status}`)
     }
   }
+
   return res.json()
 }
 

@@ -46,8 +46,8 @@ export default function Home() {
       setGeneratedFiles(res.files)
       setAppId(res.app_id)
       setStage('done')
-    } catch {
-      setError('Code generation failed. Please try again.')
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Code generation failed. Please try again.')
       setStage('error')
     }
   }, [setGeneratedFiles, setAppId, setStage, setError])
@@ -92,8 +92,8 @@ export default function Home() {
           addMessage({ role: 'user', content: res.transcribed, timestamp: new Date() })
           await processResponse({ ...res, session_id: curSession }, false)
         }
-      } catch {
-        setError('Something went wrong. Please try again.')
+      } catch (e) {
+        setError(e instanceof Error ? e.message : 'Something went wrong. Please try again.')
         setStage('error')
       }
     } else {
@@ -122,8 +122,8 @@ export default function Home() {
         const res = await continueInterviewText(curSession, text)
         await processResponse({ ...res, session_id: curSession }, false)
       }
-    } catch {
-      setError('Something went wrong. Please try again.')
+ } catch (e) {
+      setError(e instanceof Error ? e.message : 'Something went wrong. Please try again.')
       setStage('error')
     }
   }, [textInput, setStage, setError, addMessage, processResponse])
