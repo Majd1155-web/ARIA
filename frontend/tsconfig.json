@@ -1,0 +1,60 @@
+{
+  "compilerOptions": {
+    // ── Compilation target ──────────────────────────────────
+    "target": "ES2017",
+    "lib": ["dom", "dom.iterable", "esnext"],
+
+    // ── Module resolution ───────────────────────────────────
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "resolveJsonModule": true,
+    "esModuleInterop": true,
+    "isolatedModules": true,
+
+    // ── JSX ─────────────────────────────────────────────────
+    "jsx": "react-jsx",
+
+    // ── Strict type checking ────────────────────────────────
+    "strict": true,                        // enables all strict checks
+    "noImplicitAny": true,                 // no implicit any types
+    "strictNullChecks": true,              // null/undefined must be handled
+    "strictFunctionTypes": true,           // strict function parameter types
+    "strictPropertyInitialization": true,  // class properties must be initialized
+    "noImplicitReturns": true,             // all code paths must return a value
+    "noFallthroughCasesInSwitch": true,    // switch cases must break or return
+    "noUncheckedIndexedAccess": true,      // array/object access may be undefined
+    "exactOptionalPropertyTypes": true,    // optional props cannot be set to undefined explicitly
+
+    // ── Code quality ────────────────────────────────────────
+    "noUnusedLocals": true,                // error on unused local variables
+    "noUnusedParameters": true,            // error on unused function parameters
+    "forceConsistentCasingInFileNames": true, // case-sensitive imports
+
+    // ── Output ──────────────────────────────────────────────
+    "noEmit": true,         // Next.js handles compilation
+    "skipLibCheck": true,   // skip type checking node_modules
+    "allowJs": true,        // allow .js files alongside .ts
+
+    // ── Path aliases ────────────────────────────────────────
+    "paths": {
+      "@/*": ["./*"]
+    },
+
+    // ── Next.js specific ────────────────────────────────────
+    "incremental": true,
+    "plugins": [
+      { "name": "next" }
+    ]
+  },
+  "include": [
+    "next-env.d.ts",
+    "**/*.ts",
+    "**/*.tsx",
+    ".next/types/**/*.ts",
+    ".next/dev/types/**/*.ts",
+    "**/*.mts"
+  ],
+  "exclude": [
+    "node_modules"
+  ]
+}

@@ -1,0 +1,84 @@
+@import "tailwindcss";
+
+/* ── ARIA Design Tokens ─────────────────────────────────── */
+:root {
+  --background:          8 8 16;
+  --foreground:          232 228 220;
+
+  --card:                15 15 26;
+  --card-foreground:     232 228 220;
+
+  --primary:             216 124 42;
+  --primary-foreground:  8 8 16;
+
+  --secondary:           30 30 50;
+  --secondary-foreground:200 190 170;
+
+  --muted:               20 20 35;
+  --muted-foreground:    120 115 105;
+
+  --accent:              216 124 42;
+  --accent-foreground:   8 8 16;
+
+  --destructive:         220 50 50;
+  --destructive-foreground: 255 255 255;
+
+  --border:              255 255 255 / 0.08;
+  --input:               255 255 255 / 0.06;
+  --ring:                216 124 42;
+
+  --radius: 0.75rem;
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 2px;
+}
+
+html {
+  height: 100%;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  scroll-behavior: smooth;
+}
+
+body {
+  height: 100%;
+  min-height: 100vh;
+  background: #080810;
+  color: #e8e4dc;
+  font-family: 'Inter', system-ui, -apple-system, sans-serif;
+  overflow-x: hidden;
+}
+
+/* scrollbar */
+::-webkit-scrollbar { width: 4px; height: 4px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: #2a2a3a; border-radius: 4px; }
+::-webkit-scrollbar-thumb:hover { background: #3a3a4a; }
+
+/* selection */
+::selection { background: #d87c2a33; color: #e8e4dc; }
+
+/* focus visible */
+:focus-visible {
+  outline: 2px solid #d87c2a66;
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+/* smooth transitions on interactive elements */
+button, input, textarea, a {
+  transition-property: color, background-color, border-color, opacity, transform, box-shadow;
+  transition-duration: 150ms;
+  transition-timing-function: ease;
+}
+
+/* remove browser default focus rectangle on inputs */
+input:focus,
+textarea:focus,
+button:focus {
+  outline: none !important;
+  box-shadow: none !important;
+}
