@@ -107,18 +107,19 @@ export default function Home() {
   ])
 
   // ── mic handler ───────────────────────────────────────────
-  const handleMicPress = useCallback(async () => {
+ const handleMicPress = useCallback(async () => {
     if (isRecordingRef.current) {
-      // stop recording and process audio
-      const blob       = await stopRecording()
-      const curStage   = useARIAStore.getState().stage
+      // read state BEFORE stopping — stage is still 'recording'
+      // so we need to know what stage we were in before recording started
       const curSession = useARIAStore.getState().sessionId
+      const isFirstTurn = curSession === null
 
+      const blob = await stopRecording()
       setStage('transcribing')
 
       try {
-        if (curStage === 'idle' || curStage === 'recording') {
-          // first turn — start a new interview
+        if (isFirstTurn) {
+          // no session exists yet — this is the first message
           const res = await startInterview(blob)
           addMessage({
             role:      'user',
@@ -127,8 +128,8 @@ export default function Home() {
           })
           setIsTyping(true)
           await processResponse(res, true)
-        } else if (curStage === 'interviewing' && curSession) {
-          // subsequent turn — continue existing interview
+        } else {
+          // session exists — continue the interview
           const res = await continueInterview(curSession, blob)
           addMessage({
             role:      'user',
