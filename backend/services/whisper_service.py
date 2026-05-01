@@ -161,19 +161,31 @@ def _validate_text(text: str) -> str:
 
 # ── TRANSCRIPTION BACKENDS ───────────────────────────────────
 
+def _is_likely_english(text: str) -> bool:
+    """
+    Checks if text is likely English based on character composition.
+    Returns True if more than 70% of alphabetic characters are ASCII.
+    """
+    if not text:
+        return False
+    alpha_chars = [c for c in text if c.isalpha()]
+    if not alpha_chars:
+        return False
+    ascii_chars = [c for c in alpha_chars if ord(c) < 128]
+    return (len(ascii_chars) / len(alpha_chars)) > 0.70
+
 async def _transcribe_api(audio_bytes: bytes, tmp_path: str) -> dict:
     """
     Transcribes audio using OpenAI's Whisper API.
 
-    Uses the "whisper-1" model — OpenAI's largest hosted Whisper.
-    Returns verbose JSON for language detection confidence.
+    Key settings:
+    - response_format="verbose_json" gives us language detection
+    - No language hint = auto-detect (correct for multilingual support)
+    - The API transcribes, never translates
 
-    Args:
-        audio_bytes: raw audio bytes (used for size check)
-        tmp_path:    path to the saved temp audio file
-
-    Returns:
-        dict with text and language
+    If Whisper incorrectly detects language, the user can
+    simply type their message using the text input instead.
+    This is the standard approach used by all major voice apps.
     """
     with open(tmp_path, "rb") as f:
         response = _api_client.audio.transcriptions.create(
@@ -185,9 +197,9 @@ async def _transcribe_api(audio_bytes: bytes, tmp_path: str) -> dict:
     text     = getattr(response, "text",     "") or ""
     language = getattr(response, "language", "en") or "en"
 
+    print(f"[whisper/api] lang={language} text={truncate_text(text, 80)}")
+
     return {"text": text, "language": language}
-
-
 async def _transcribe_local(tmp_path: str) -> dict:
     """
     Transcribes audio using the local Whisper model.
@@ -289,7 +301,10 @@ async def transcribe_audio(audio_bytes: bytes) -> dict:
 
     # validate result
     text     = _validate_text(result["text"])
-    language = result.get("language", "en") or "en"
+
+    # normalize language code — Whisper sometimes returns full names
+    from utils.helpers import normalize_language_code
+    language = normalize_language_code(result.get("language", "en"))
 
     # calculate confidence
     duration_ms = int((time.time() - start) * 1000)

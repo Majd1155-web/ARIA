@@ -8,9 +8,13 @@ import type { Message }      from '@/app/types'
 
 interface ConversationThreadProps {
   messages: Message[]
+  isTyping?: boolean
 }
 
-export function ConversationThread({ messages }: ConversationThreadProps) {
+export function ConversationThread({
+  messages,
+  isTyping = false
+}: ConversationThreadProps) {
   const bottomRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -82,6 +86,45 @@ export function ConversationThread({ messages }: ConversationThreadProps) {
           </div>
         </motion.div>
       ))}
+      {/* ARIA typing indicator */}
+      {isTyping && (
+        <motion.div
+          initial={{ opacity: 0, y: 8 }}
+          animate={{ opacity: 1, y: 0 }}
+          className="flex gap-3 items-start"
+        >
+          <div className="
+            w-8 h-8 rounded-full flex-shrink-0
+            flex items-center justify-center
+            text-[10px] font-bold
+            bg-gradient-to-b from-orange-500/40 to-orange-600/20
+            text-orange-300 border border-orange-500/30
+            shadow-[0_0_12px_#d87c2a30]
+          ">
+            A
+          </div>
+          <div className="
+            px-4 py-3 rounded-2xl rounded-tl-sm
+            bg-gradient-to-b from-white/7 to-white/4
+            border border-white/10
+          ">
+            <div className="flex gap-1.5 items-center h-4">
+              {[0, 1, 2].map((i) => (
+                <motion.div
+                  key={i}
+                  className="w-1.5 h-1.5 rounded-full bg-orange-400/60"
+                  animate={{ opacity: [0.3, 1, 0.3], scale: [0.8, 1.2, 0.8] }}
+                  transition={{
+                    duration: 1,
+                    repeat: Infinity,
+                    delay: i * 0.2
+                  }}
+                />
+              ))}
+            </div>
+          </div>
+        </motion.div>
+      )}
       <div ref={bottomRef} />
     </div>
   )

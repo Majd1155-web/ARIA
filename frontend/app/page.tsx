@@ -1,6 +1,7 @@
 /**
  * app/page.tsx
  * ARIA pipeline orchestrator — connects components, no UI logic here.
+ * All UI lives in components/interview/.
  */
 
 'use client'
@@ -13,8 +14,10 @@ import { useMicrophone }  from '@/app/hooks/useMicrophone'
 import { COPY }           from '@/app/constants'
 
 import {
-  startInterview, startInterviewText,
-  continueInterview, continueInterviewText,
+  startInterview,
+  startInterviewText,
+  continueInterview,
+  continueInterviewText,
   generateApp,
 } from '@/app/services/api'
 
@@ -30,16 +33,28 @@ import { DoneStage }       from '@/app/components/interview/DoneStage'
 import type { GeneratedFile, InterviewResponse } from '@/app/types'
 
 export default function Home() {
+  // ── global state ──────────────────────────────────────────
   const {
-    stage, messages, spec, generatedFiles, error,
+    stage, messages, spec, generatedFiles, error, isTyping,
     setStage, setSessionId, addMessage, setTranscript,
-    setLanguage, setSpec, setGeneratedFiles, setAppId, setError, reset,
+    setLanguage, setSpec, setGeneratedFiles, setAppId,
+    setError, setIsTyping, reset,
   } = useARIAStore()
 
+  // ── local state ───────────────────────────────────────────
   const [textInput, setTextInput] = useState('')
-  const { isRecording, isRecordingRef, startRecording, stopRecording } = useMicrophone()
 
-  // ── generate ─────────────────────────────────────────────
+  // ── microphone ────────────────────────────────────────────
+  const {
+    isRecording,
+    isRecordingRef,
+    error:        micError,
+    errorMessage: micErrorMessage,
+    startRecording,
+    stopRecording,
+  } = useMicrophone()
+
+  // ── generate app ─────────────────────────────────────────
   const handleGenerate = useCallback(async (sid: string) => {
     try {
       const res = await generateApp(sid)
@@ -47,12 +62,16 @@ export default function Home() {
       setAppId(res.app_id)
       setStage('done')
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Code generation failed. Please try again.')
+      setError(
+        e instanceof Error
+          ? e.message
+          : 'Code generation failed. Please try again.'
+      )
       setStage('error')
     }
   }, [setGeneratedFiles, setAppId, setStage, setError])
 
-  // ── process interview response ────────────────────────────
+  // ── process backend interview response ────────────────────
   const processResponse = useCallback(async (
     res: InterviewResponse,
     isFirst: boolean
@@ -64,77 +83,133 @@ export default function Home() {
     }
 
     if (res.done && res.spec) {
+      // interview complete — move to generation
       setSpec(res.spec)
-      addMessage({ role: 'aria', content: COPY.ARIA_DONE_MSG, timestamp: new Date() })
+      addMessage({
+        role:      'aria',
+        content:   COPY.ARIA_DONE_MSG,
+        timestamp: new Date(),
+      })
       setStage('generating')
       await handleGenerate(res.session_id)
     } else if (res.reply) {
-      addMessage({ role: 'aria', content: res.reply, timestamp: new Date() })
+      // ARIA has a follow-up question
+      addMessage({
+        role:      'aria',
+        content:   res.reply,
+        timestamp: new Date(),
+      })
       setStage('interviewing')
     }
-  }, [setSessionId, setTranscript, setLanguage, setSpec,
-      addMessage, setStage, handleGenerate])
+  }, [
+    setSessionId, setTranscript, setLanguage,
+    setSpec, addMessage, setStage, handleGenerate,
+  ])
 
-  // ── mic ───────────────────────────────────────────────────
+  // ── mic handler ───────────────────────────────────────────
   const handleMicPress = useCallback(async () => {
     if (isRecordingRef.current) {
+      // stop recording and process audio
       const blob       = await stopRecording()
       const curStage   = useARIAStore.getState().stage
       const curSession = useARIAStore.getState().sessionId
+
       setStage('transcribing')
+
       try {
         if (curStage === 'idle' || curStage === 'recording') {
+          // first turn — start a new interview
           const res = await startInterview(blob)
-          addMessage({ role: 'user', content: res.transcribed, timestamp: new Date() })
+          addMessage({
+            role:      'user',
+            content:   res.transcribed,
+            timestamp: new Date(),
+          })
+          setIsTyping(true)
           await processResponse(res, true)
         } else if (curStage === 'interviewing' && curSession) {
+          // subsequent turn — continue existing interview
           const res = await continueInterview(curSession, blob)
-          addMessage({ role: 'user', content: res.transcribed, timestamp: new Date() })
+          addMessage({
+            role:      'user',
+            content:   res.transcribed,
+            timestamp: new Date(),
+          })
+          setIsTyping(true)
           await processResponse({ ...res, session_id: curSession }, false)
         }
       } catch (e) {
-        setError(e instanceof Error ? e.message : 'Something went wrong. Please try again.')
+        setError(
+          e instanceof Error
+            ? e.message
+            : 'Something went wrong. Please try again.'
+        )
         setStage('error')
+      } finally {
+        setIsTyping(false)
       }
     } else {
+      // start recording
       await startRecording()
       setStage('recording')
     }
-  }, [isRecordingRef, stopRecording, startRecording,
-      setStage, setError, addMessage, processResponse])
+  }, [
+    isRecordingRef, stopRecording, startRecording,
+    setStage, setError, setIsTyping, addMessage, processResponse,
+  ])
 
-  // ── text ──────────────────────────────────────────────────
+  // ── text handler ──────────────────────────────────────────
   const handleTextSubmit = useCallback(async () => {
     const text       = textInput.trim()
     if (!text) return
+
     const curStage   = useARIAStore.getState().stage
     const curSession = useARIAStore.getState().sessionId
 
     setTextInput('')
     addMessage({ role: 'user', content: text, timestamp: new Date() })
-    setStage('transcribing')
+
+    // show transcribing briefly then switch to interviewing
+    // so the typing indicator appears in the chat
+    setStage('interviewing')
+    setIsTyping(true)
 
     try {
-      if (curStage === 'idle' || curStage === 'transcribing') {
+      if (curStage === 'idle' || curStage === 'interviewing' && !curSession) {
         const res = await startInterviewText(text)
         await processResponse(res, true)
       } else if (curStage === 'interviewing' && curSession) {
         const res = await continueInterviewText(curSession, text)
         await processResponse({ ...res, session_id: curSession }, false)
+      } else {
+        // idle stage via text — treat as first message
+        const res = await startInterviewText(text)
+        await processResponse(res, true)
       }
- } catch (e) {
-      setError(e instanceof Error ? e.message : 'Something went wrong. Please try again.')
+    } catch (e) {
+      setError(
+        e instanceof Error
+          ? e.message
+          : 'Something went wrong. Please try again.'
+      )
       setStage('error')
+    } finally {
+      setIsTyping(false)
     }
-  }, [textInput, setStage, setError, addMessage, processResponse])
+  }, [
+    textInput, setStage, setIsTyping,
+    setError, addMessage, processResponse,
+  ])
 
-  // ── download ──────────────────────────────────────────────
+  // ── download generated files ──────────────────────────────
   const handleDownload = useCallback(() => {
     generatedFiles.forEach((f: GeneratedFile) => {
       const blob = new Blob([f.content], { type: 'text/plain' })
       const url  = URL.createObjectURL(blob)
       const a    = document.createElement('a')
-      a.href = url; a.download = f.path.replace('/', '_'); a.click()
+      a.href     = url
+      a.download = f.path.replace('/', '_')
+      a.click()
       URL.revokeObjectURL(url)
     })
   }, [generatedFiles])
@@ -144,11 +219,12 @@ export default function Home() {
     <div className="min-h-screen flex flex-col bg-[#080810]">
       <Header />
 
-      {/* background glow */}
+      {/* ambient background glows */}
       <div className="fixed inset-0 pointer-events-none overflow-hidden -z-10">
         <div className="
           absolute top-1/4 left-1/2 -translate-x-1/2
-          w-64 sm:w-96 lg:w-[32rem] h-64 sm:h-96 lg:h-[32rem]
+          w-64 sm:w-96 lg:w-[32rem]
+          h-64 sm:h-96 lg:h-[32rem]
           bg-orange-500/4 rounded-full blur-3xl
         " />
         <div className="
@@ -158,7 +234,6 @@ export default function Home() {
         " />
       </div>
 
-      {/* main */}
       <main className="
         flex-1 flex flex-col items-center justify-center
         px-4 sm:px-6 lg:px-8
@@ -172,9 +247,13 @@ export default function Home() {
         ">
           <AnimatePresence mode="wait">
 
+            {/* idle or recording — show hero */}
             {(stage === 'idle' || stage === 'recording') && (
               <HeroStage
+                key="hero"
                 isRecording={isRecording}
+                micError={micError}
+                micErrorMessage={micErrorMessage}
                 textInput={textInput}
                 onMicPress={handleMicPress}
                 onTextChange={setTextInput}
@@ -182,27 +261,42 @@ export default function Home() {
               />
             )}
 
+            {/* transcribing — show spinner */}
             {stage === 'transcribing' && (
-              <LoadingSpinner key="transcribing" message={COPY.TRANSCRIBING} />
+              <LoadingSpinner
+                key="transcribing"
+                message={COPY.TRANSCRIBING}
+              />
             )}
 
+            {/* interviewing — show chat */}
             {stage === 'interviewing' && (
               <InterviewStage
+                key="interviewing"
                 messages={messages}
                 isRecording={isRecording}
+                isTyping={isTyping}
                 textInput={textInput}
+                micError={micError}
+                micErrorMessage={micErrorMessage}
                 onMicPress={handleMicPress}
                 onTextChange={setTextInput}
                 onTextSubmit={handleTextSubmit}
               />
             )}
 
+            {/* generating — show spinner with app name */}
             {stage === 'generating' && (
-              <GeneratingStage spec={spec} />
+              <GeneratingStage
+                key="generating"
+                spec={spec}
+              />
             )}
 
+            {/* done — show results */}
             {stage === 'done' && spec && (
               <DoneStage
+                key="done"
                 spec={spec}
                 generatedFiles={generatedFiles}
                 onDownload={handleDownload}
@@ -210,6 +304,7 @@ export default function Home() {
               />
             )}
 
+            {/* error — show error card */}
             {stage === 'error' && (
               <ErrorCard
                 key="error"

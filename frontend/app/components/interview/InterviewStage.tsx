@@ -1,3 +1,10 @@
+/**
+ * components/interview/InterviewStage.tsx
+ * ----------------------------------------
+ * Active interview screen — conversation + input options.
+ * Shows chat history, typing indicator, text input, and mic.
+ */
+
 'use client'
 
 import { motion }             from 'framer-motion'
@@ -6,19 +13,30 @@ import { MicButton }          from './MicButton'
 import { TextInput }          from './TextInput'
 import { ConversationThread } from './ConversationThread'
 import type { Message }       from '@/app/types'
+import type { MicError }      from '@/app/hooks/useMicrophone'
 
 interface InterviewStageProps {
-  messages:     Message[]
-  isRecording:  boolean
-  textInput:    string
-  onMicPress:   () => void
-  onTextChange: (value: string) => void
-  onTextSubmit: () => void
+  messages:        Message[]
+  isRecording:     boolean
+  isTyping:        boolean
+  textInput:       string
+  micError?:       MicError | null
+  micErrorMessage?:string | null
+  onMicPress:      () => void
+  onTextChange:    (value: string) => void
+  onTextSubmit:    () => void
 }
 
 export function InterviewStage({
-  messages, isRecording, textInput,
-  onMicPress, onTextChange, onTextSubmit,
+  messages,
+  isRecording,
+  isTyping,
+  textInput,
+  micError,
+  micErrorMessage,
+  onMicPress,
+  onTextChange,
+  onTextSubmit,
 }: InterviewStageProps) {
   return (
     <motion.div
@@ -62,29 +80,44 @@ export function InterviewStage({
             </p>
           </div>
           <div className="ml-auto flex items-center gap-2">
-            <span className="w-1.5 h-1.5 rounded-full bg-green-400
-                             shadow-[0_0_6px_#4ade80]" />
-            <span className="text-[11px] text-white/30">Active</span>
+            {isTyping ? (
+              <>
+                <span className="w-1.5 h-1.5 rounded-full bg-orange-400
+                                 shadow-[0_0_6px_#f97316] animate-pulse" />
+                <span className="text-[11px] text-orange-400/70">Thinking...</span>
+              </>
+            ) : (
+              <>
+                <span className="w-1.5 h-1.5 rounded-full bg-green-400
+                                 shadow-[0_0_6px_#4ade80]" />
+                <span className="text-[11px] text-white/30">Active</span>
+              </>
+            )}
           </div>
         </div>
 
         {/* messages area */}
         <div className="flex-1 px-5 lg:px-7 py-5 lg:py-6">
-          <ConversationThread messages={messages} />
+          <ConversationThread
+            messages={messages}
+            isTyping={isTyping}
+          />
         </div>
 
-        {/* input area — clear separation */}
+        {/* input area */}
         <div className="
           px-5 lg:px-7 pt-4 pb-6
           border-t border-white/6
           bg-white/2
           space-y-4
         ">
+          {/* disable input while ARIA is typing */}
           <TextInput
             value={textInput}
-            placeholder={COPY.TEXT_ANSWER}
+            placeholder={isTyping ? 'ARIA is thinking...' : COPY.TEXT_ANSWER}
             onChange={onTextChange}
             onSubmit={onTextSubmit}
+            disabled={isTyping}
             variant="chat"
           />
 
@@ -96,12 +129,16 @@ export function InterviewStage({
                 isRecording={isRecording}
                 size="sm"
                 onClick={onMicPress}
+                error={micError}
+                errorMessage={micErrorMessage}
               />
-              <p className={`text-xs transition-colors duration-300 ${
-                isRecording ? 'text-red-400' : 'text-white/30'
-              }`}>
-                {isRecording ? COPY.MIC_RECORDING : COPY.MIC_ANSWER}
-              </p>
+              {!micError && (
+                <p className={`text-xs transition-colors duration-300 ${
+                  isRecording ? 'text-red-400' : 'text-white/30'
+                }`}>
+                  {isRecording ? COPY.MIC_RECORDING : COPY.MIC_ANSWER}
+                </p>
+              )}
             </div>
             <div className="flex-1 h-px bg-white/6" />
           </div>

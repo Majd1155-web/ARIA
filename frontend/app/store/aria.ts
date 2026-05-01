@@ -16,6 +16,7 @@ interface ARIAStore {
   generatedFiles: GeneratedFile[]
   appId:          string | null
   error:          string | null
+  isTyping: boolean
 
   setStage:          (stage: Stage) => void
   setSessionId:      (id: string) => void
@@ -27,6 +28,7 @@ interface ARIAStore {
   setAppId:          (id: string) => void
   setError:          (error: string | null) => void
   reset:             () => void
+  setIsTyping: (v: boolean) => void
 }
 
 const initial = {
@@ -39,6 +41,7 @@ const initial = {
   generatedFiles: [],
   appId:          null,
   error:          null,
+  isTyping: false,
 }
 
 export const useARIAStore = create<ARIAStore>((set) => ({
@@ -53,4 +56,5 @@ export const useARIAStore = create<ARIAStore>((set) => ({
   setAppId:          (id)      => set({ appId: id }),
   setError:          (error)   => set({ error }),
   reset:             ()        => set(initial),
+  setIsTyping: (v) => set({ isTyping: v }),
 }))
