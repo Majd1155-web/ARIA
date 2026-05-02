@@ -5,7 +5,8 @@
 
 export type Stage =
   | 'idle'
-  | 'recording'
+  | 'recording'            // recording from hero screen
+  | 'interview-recording'  // recording from interview screen
   | 'transcribing'
   | 'interviewing'
   | 'generating'

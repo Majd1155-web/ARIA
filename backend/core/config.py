@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     # ── AI Services ─────────────────────────────────────────
     anthropic_api_key: str
     openai_api_key: str = ""
+    deepgram_api_key:  str = ""
 
     # ── Database ────────────────────────────────────────────
     database_url: str

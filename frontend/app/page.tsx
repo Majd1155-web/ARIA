@@ -150,9 +150,11 @@ export default function Home() {
         setIsTyping(false)
       }
     } else {
-      // start recording
-      await startRecording()
-      setStage('recording')
+    // start recording — use different stage depending on context
+    const curSession = useARIAStore.getState().sessionId
+    await startRecording()
+    // if session exists we're in interview — stay on interview screen
+    setStage(curSession ? 'interview-recording' : 'recording')
     }
   }, [
     isRecordingRef, stopRecording, startRecording,
@@ -248,7 +250,7 @@ export default function Home() {
         ">
           <AnimatePresence mode="wait">
 
-            {/* idle or recording — show hero */}
+            {/* idle or recording from hero — show hero */}
             {(stage === 'idle' || stage === 'recording') && (
               <HeroStage
                 key="hero"
@@ -270,8 +272,8 @@ export default function Home() {
               />
             )}
 
-            {/* interviewing — show chat */}
-            {stage === 'interviewing' && (
+            {/* interviewing OR recording from interview — stay on chat */}
+            {(stage === 'interviewing' || stage === 'interview-recording') && (
               <InterviewStage
                 key="interviewing"
                 messages={messages}

@@ -1,38 +1,32 @@
 """
 services/whisper_service.py
 ----------------------------
-Voice transcription service for ARIA.
+Hybrid transcription service for ARIA.
 
-Supports two modes, selected automatically at startup:
+Strategy (simple and correct):
+  1. Try Deepgram Nova-2 first — excellent for English and accented speech
+  2. If Deepgram returns empty/fails → Whisper API (best for other languages)
+  3. If Whisper API fails → local Whisper model
 
-  API mode (preferred):
-    Uses OpenAI's hosted Whisper API — their largest model
-    running on GPU. Best accuracy on any accent, any language.
-    Requires OPENAI_API_KEY in .env.
-    Cost: ~$0.006 per minute of audio (negligible).
-
-  Local mode (fallback):
-    Uses the Whisper "small" model running on your CPU.
-    Free, works offline, slightly lower accuracy.
-    Used automatically when no OpenAI key is configured.
-
-The rest of the app always calls transcribe_audio() —
-it never needs to know which mode is active.
+No pre-detection step — that was causing the language lock-in bug.
+Deepgram handles English natively. Whisper handles everything else.
 """
 
 import os
 import time
 import tempfile
+import httpx
 import whisper
 
 from core.config   import settings
 from core.errors   import TranscriptionError
-from utils.helpers import truncate_text
+from utils.helpers import truncate_text, normalize_language_code
 
 # ── CONSTANTS ────────────────────────────────────────────────
 
 MIN_AUDIO_BYTES = 1_000
 MAX_AUDIO_BYTES = settings.max_audio_size_bytes
+MIN_TEXT_LENGTH = 3
 
 NOISE_PHRASES = {
     "you", "thanks for watching", "thank you",
@@ -41,223 +35,269 @@ NOISE_PHRASES = {
     "(music)", "(applause)", "uh", "um", "hmm",
 }
 
-MIN_TEXT_LENGTH = 3
 
+# ── CLIENT SETUP ─────────────────────────────────────────────
 
-# ── MODE DETECTION ───────────────────────────────────────────
-
-def _detect_mode() -> str:
+def _setup_clients() -> tuple:
     """
-    Determines which transcription mode to use based on config.
-
-    Returns "api" if OpenAI API key is configured and looks valid.
-    Returns "local" otherwise.
-
-    Called once at module load — mode is fixed for the lifetime
-    of the server process.
+    Initializes all transcription clients at startup.
+    Returns: (local_model, openai_client, deepgram_available)
     """
+    openai_client      = None
+    deepgram_available = False
+    local_model        = None
+
+    # OpenAI Whisper API
     key = settings.openai_api_key
     if key and key.startswith("sk-") and len(key) > 20:
-        return "api"
-    return "local"
-
-
-_MODE = _detect_mode()
-
-
-# ── MODEL / CLIENT LOADING ───────────────────────────────────
-
-def _setup() -> tuple:
-    """
-    Sets up the transcription backend based on detected mode.
-
-    API mode:   initializes OpenAI client
-    Local mode: loads Whisper model into memory
-
-    Returns:
-        tuple of (local_model | None, openai_client | None)
-    """
-    if _MODE == "api":
         try:
             from openai import OpenAI
-            client = OpenAI(api_key=settings.openai_api_key)
-            print(f"[whisper] Mode: API (OpenAI Whisper)")
-            return None, client
-        except ImportError:
-            print("[whisper] OpenAI package not found — falling back to local")
+            openai_client = OpenAI(api_key=key)
+            print(f"[transcription] Whisper API: ✓ ready")
         except Exception as e:
-            print(f"[whisper] API setup failed ({e}) — falling back to local")
+            print(f"[transcription] Whisper API: ✗ {e}")
 
-    # local mode
-    print(f"[whisper] Mode: LOCAL (small model)")
-    start = time.time()
-    model = whisper.load_model("small")
-    print(f"[whisper] Local model ready in {time.time()-start:.1f}s")
-    return model, None
+    # Deepgram
+    dg_key = settings.deepgram_api_key
+    if dg_key and len(dg_key) > 10:
+        deepgram_available = True
+        print(f"[transcription] Deepgram Nova-2: ✓ ready")
+    else:
+        print(f"[transcription] Deepgram Nova-2: ✗ no key configured")
+
+    # Local Whisper — always load as emergency fallback
+    try:
+        print(f"[transcription] Loading local Whisper model...")
+        start       = time.time()
+        local_model = whisper.load_model("small")
+        print(f"[transcription] Local Whisper: ✓ ready in {time.time()-start:.1f}s")
+    except Exception as e:
+        print(f"[transcription] Local Whisper: ✗ {e}")
+
+    return local_model, openai_client, deepgram_available
 
 
-_local_model, _api_client = _setup()
+_local_model, _openai_client, _deepgram_available = _setup_clients()
 
 
 # ── VALIDATION ───────────────────────────────────────────────
 
 def _validate_audio(audio_bytes: bytes) -> None:
-    """
-    Validates raw audio bytes before transcription.
-
-    Raises TranscriptionError if:
-    - Audio is empty
-    - Audio is below minimum size (likely silence or a tap)
-    - Audio exceeds maximum size limit
-    """
+    """Validates raw audio bytes before transcription."""
     size = len(audio_bytes)
 
     if size == 0:
-        raise TranscriptionError("No audio received. Please try recording again.")
+        raise TranscriptionError(
+            "No audio received. Please try recording again.")
 
     if size < MIN_AUDIO_BYTES:
         raise TranscriptionError(
-            "Recording too short. Please speak for at least 1 second."
-        )
+            "Recording too short. Please speak for at least 1 second.")
 
     if size > MAX_AUDIO_BYTES:
         mb     = size / 1024 / 1024
         max_mb = MAX_AUDIO_BYTES / 1024 / 1024
         raise TranscriptionError(
-            f"Recording too large ({mb:.1f}MB). "
-            f"Maximum is {max_mb:.0f}MB."
-        )
+            f"Recording too large ({mb:.1f}MB). Maximum is {max_mb:.0f}MB.")
 
 
 def _validate_text(text: str) -> str:
-    """
-    Validates the transcription result from Whisper.
-
-    Cleans and checks for empty text, noise phrases,
-    and minimum meaningful length.
-
-    Returns cleaned text or raises TranscriptionError.
-    """
-    cleaned = text.strip()
+    """Validates and cleans transcription result."""
+    cleaned = text.strip().strip(".")
 
     if not cleaned:
         raise TranscriptionError(
-            "No speech detected. Please speak clearly and try again."
-        )
+            "No speech detected. Please speak clearly and try again.")
 
     if len(cleaned) < MIN_TEXT_LENGTH:
         raise TranscriptionError(
-            "Could not understand the recording. Please try again."
-        )
+            "Could not understand the recording. Please try again.")
 
-    if cleaned.lower().rstrip(".") in NOISE_PHRASES:
+    if len(cleaned) < 6 and cleaned.lower() in NOISE_PHRASES:
         raise TranscriptionError(
             "Only background noise detected. "
-            "Please speak clearly into your microphone."
-        )
+            "Please speak clearly into your microphone.")
 
     return cleaned
 
 
-# ── TRANSCRIPTION BACKENDS ───────────────────────────────────
+# ── DEEPGRAM ─────────────────────────────────────────────────
 
-def _is_likely_english(text: str) -> bool:
+async def _transcribe_deepgram(audio_bytes: bytes) -> dict | None:
     """
-    Checks if text is likely English based on character composition.
-    Returns True if more than 70% of alphabetic characters are ASCII.
-    """
-    if not text:
-        return False
-    alpha_chars = [c for c in text if c.isalpha()]
-    if not alpha_chars:
-        return False
-    ascii_chars = [c for c in alpha_chars if ord(c) < 128]
-    return (len(ascii_chars) / len(alpha_chars)) > 0.70
+    Transcribes audio using Deepgram Nova-2.
 
-async def _transcribe_api(audio_bytes: bytes, tmp_path: str) -> dict:
-    """
-    Transcribes audio using OpenAI's Whisper API.
-
-    Key settings:
-    - response_format="verbose_json" gives us language detection
-    - No language hint = auto-detect (correct for multilingual support)
-    - The API transcribes, never translates
-
-    If Whisper incorrectly detects language, the user can
-    simply type their message using the text input instead.
-    This is the standard approach used by all major voice apps.
-    """
-    with open(tmp_path, "rb") as f:
-        response = _api_client.audio.transcriptions.create(
-            model           = "whisper-1",
-            file            = f,
-            response_format = "verbose_json",
-        )
-
-    text     = getattr(response, "text",     "") or ""
-    language = getattr(response, "language", "en") or "en"
-
-    print(f"[whisper/api] lang={language} text={truncate_text(text, 80)}")
-
-    return {"text": text, "language": language}
-async def _transcribe_local(tmp_path: str) -> dict:
-    """
-    Transcribes audio using the local Whisper model.
-
-    Runs on CPU — slower than API but free and offline.
-    fp16=False prevents the FP16-not-supported warning on CPU.
-
-    Args:
-        tmp_path: path to the saved temp audio file
+    Deepgram auto-detects language — we do NOT pass a language hint.
+    This avoids the lock-in problem. Nova-2 is excellent at:
+    - English with any accent
+    - Detecting when speech is not English
 
     Returns:
-        dict with text and language
+        dict with text and language, or None if failed/empty
     """
-    result = _local_model.transcribe(
-        tmp_path,
-        verbose = False,
-        fp16    = False,
-        task    = "transcribe",
-    )
+    url = "https://api.deepgram.com/v1/listen"
 
-    text     = result.get("text",     "") or ""
-    language = result.get("language", "en") or "en"
+    params = {
+        "model":        "nova-2",
+        "detect_language": "true",   # auto-detect — no hint
+        "smart_format": "true",
+        "punctuate":    "true",
+    }
 
-    return {"text": text, "language": language}
+    headers = {
+        "Authorization": f"Token {settings.deepgram_api_key}",
+        "Content-Type":  "audio/webm",
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await client.post(
+                url,
+                params  = params,
+                headers = headers,
+                content = audio_bytes,
+            )
+
+        if response.status_code != 200:
+            print(f"[transcription/deepgram] HTTP {response.status_code}")
+            return None
+
+        data = response.json()
+
+        transcript = (
+            data["results"]
+               ["channels"][0]
+               ["alternatives"][0]
+               ["transcript"]
+        )
+        confidence = (
+            data["results"]
+               ["channels"][0]
+               ["alternatives"][0]
+               .get("confidence", 0)
+        )
+
+        # get detected language from Deepgram
+        detected_lang = (
+            data["results"]
+               ["channels"][0]
+               .get("detected_language", "en")
+        )
+
+        print(
+            f"[transcription/deepgram] "
+            f"lang={detected_lang} "
+            f"confidence={confidence:.2f} "
+            f"text={truncate_text(transcript, 80)}"
+        )
+
+        if not transcript.strip():
+            print(f"[transcription/deepgram] Empty result")
+            return None
+
+        return {
+            "text":     transcript,
+            "language": normalize_language_code(detected_lang),
+        }
+
+    except Exception as e:
+        print(f"[transcription/deepgram] Failed: {e}")
+        return None
+
+
+# ── WHISPER API ───────────────────────────────────────────────
+
+async def _transcribe_whisper_api(tmp_path: str) -> dict | None:
+    """
+    Transcribes audio using OpenAI Whisper API.
+    No language hint — let Whisper detect naturally.
+
+    Returns:
+        dict with text and language, or None if failed
+    """
+    if not _openai_client:
+        return None
+
+    try:
+        with open(tmp_path, "rb") as f:
+            response = _openai_client.audio.transcriptions.create(
+                model           = "whisper-1",
+                file            = f,
+                response_format = "verbose_json",
+                # no language hint — auto-detect
+            )
+
+        text     = getattr(response, "text",     "") or ""
+        language = getattr(response, "language", "en") or "en"
+
+        print(
+            f"[transcription/whisper] "
+            f"lang={language} "
+            f"text={truncate_text(text, 80)}"
+        )
+
+        if not text.strip():
+            return None
+
+        return {
+            "text":     text,
+            "language": normalize_language_code(language),
+        }
+
+    except Exception as e:
+        print(f"[transcription/whisper] Failed: {e}")
+        return None
+
+
+# ── LOCAL WHISPER ─────────────────────────────────────────────
+
+async def _transcribe_local(tmp_path: str) -> dict | None:
+    """
+    Emergency fallback — local Whisper small model.
+    Used when both Deepgram and Whisper API are unavailable.
+    """
+    if not _local_model:
+        return None
+
+    try:
+        result   = _local_model.transcribe(
+            tmp_path, verbose=False, fp16=False, task="transcribe"
+        )
+        text     = result.get("text",     "") or ""
+        language = result.get("language", "en") or "en"
+
+        return {
+            "text":     text,
+            "language": normalize_language_code(language),
+        }
+    except Exception as e:
+        print(f"[transcription/local] Failed: {e}")
+        return None
 
 
 # ── MAIN PUBLIC FUNCTION ─────────────────────────────────────
 
 async def transcribe_audio(audio_bytes: bytes) -> dict:
     """
-    Transcribes audio bytes to text.
+    Hybrid transcription — tries best engine first, falls back.
 
-    Automatically uses API mode if OpenAI key is configured,
-    otherwise falls back to local Whisper.
+    Order:
+    1. Deepgram Nova-2 (best for English + accents, auto-detects language)
+    2. Whisper API (best for non-English, auto-detects language)
+    3. Local Whisper (offline fallback)
 
-    Args:
-        audio_bytes: raw audio from browser MediaRecorder (webm)
-
-    Returns:
-        dict with:
-            text        — cleaned transcribed string
-            language    — ISO language code ("en", "ar", "fr" etc)
-            confidence  — "high" | "medium" | "low"
-            duration_ms — processing time in milliseconds
-            mode        — "api" or "local"
-
-    Raises:
-        TranscriptionError: if audio is invalid or transcription fails
+    No pre-detection step — engines detect language themselves.
     """
     start = time.time()
-
-    # validate input
     _validate_audio(audio_bytes)
-    print(f"[whisper] Received {len(audio_bytes):,} bytes | mode={_MODE}")
+    print(f"[transcription] Received {len(audio_bytes):,} bytes")
 
-    # write to temp file
     tmp_path = None
+    result   = None
+    mode     = "unknown"
+
     try:
+        # write temp file for Whisper
         with tempfile.NamedTemporaryFile(
             delete=False,
             suffix=".webm",
@@ -266,59 +306,64 @@ async def transcribe_audio(audio_bytes: bytes) -> dict:
             tmp.write(audio_bytes)
             tmp_path = tmp.name
 
-        # transcribe with appropriate backend
-        if _MODE == "api" and _api_client:
-            result = await _transcribe_api(audio_bytes, tmp_path)
-        else:
+        # ── 1. Try Deepgram ───────────────────────────────────
+        if _deepgram_available:
+            print(f"[transcription] Trying Deepgram Nova-2...")
+            result = await _transcribe_deepgram(audio_bytes)
+            if result:
+                mode = "deepgram"
+
+        # ── 2. Try Whisper API ────────────────────────────────
+        if not result and _openai_client:
+            print(f"[transcription] Trying Whisper API...")
+            result = await _transcribe_whisper_api(tmp_path)
+            if result:
+                mode = "whisper-api"
+
+        # ── 3. Local fallback ─────────────────────────────────
+        if not result:
+            print(f"[transcription] Trying local Whisper...")
             result = await _transcribe_local(tmp_path)
+            if result:
+                mode = "local"
+
+        # ── All failed ────────────────────────────────────────
+        if not result:
+            raise TranscriptionError(
+                "Transcription failed. Please try again or use text input."
+            )
 
     except TranscriptionError:
         raise
 
     except Exception as e:
-        print(f"[whisper] Transcription error: {e}")
-        # if API fails, try local as emergency fallback
-        if _MODE == "api" and _local_model:
-            print("[whisper] API failed — attempting local fallback")
-            try:
-                result = await _transcribe_local(tmp_path)
-            except Exception as fallback_err:
-                raise TranscriptionError(
-                    f"Transcription failed: {type(e).__name__}"
-                )
-        else:
-            raise TranscriptionError(
-                f"Transcription failed: {type(e).__name__}"
-            )
+        print(f"[transcription] Unexpected error: {e}")
+        raise TranscriptionError(
+            f"Transcription failed: {type(e).__name__}"
+        )
 
     finally:
-        # always delete temp file
         if tmp_path and os.path.exists(tmp_path):
             try:
                 os.unlink(tmp_path)
             except Exception:
                 pass
 
-    # validate result
+    # validate
     text     = _validate_text(result["text"])
+    language = result["language"]
 
-    # normalize language code — Whisper sometimes returns full names
-    from utils.helpers import normalize_language_code
-    language = normalize_language_code(result.get("language", "en"))
-
-    # calculate confidence
     duration_ms = int((time.time() - start) * 1000)
-    if len(text) > 20 and language != "unknown":
-        confidence = "high"
-    elif len(text) > 8:
-        confidence = "medium"
-    else:
-        confidence = "low"
+    confidence  = (
+        "high"   if len(text) > 20 else
+        "medium" if len(text) > 8  else
+        "low"
+    )
 
     print(
-        f"[whisper] ✓ {duration_ms}ms | "
+        f"[transcription] ✓ {duration_ms}ms | "
+        f"engine={mode} | "
         f"lang={language} | "
-        f"confidence={confidence} | "
         f"text='{truncate_text(text, 80)}'"
     )
 
@@ -327,20 +372,25 @@ async def transcribe_audio(audio_bytes: bytes) -> dict:
         "language":    language,
         "confidence":  confidence,
         "duration_ms": duration_ms,
-        "mode":        _MODE,
+        "mode":        mode,
     }
 
 
 # ── INFO ─────────────────────────────────────────────────────
 
 def get_model_info() -> dict:
-    """
-    Returns current transcription backend info.
-    Used by the /health endpoint.
-    """
+    """Returns current transcription backend info."""
+    engines = []
+    if _deepgram_available:
+        engines.append("deepgram-nova-2")
+    if _openai_client:
+        engines.append("whisper-api")
+    if _local_model:
+        engines.append("whisper-local")
+
     return {
-        "mode":   _MODE,
-        "model":  "whisper-1" if _MODE == "api" else "small",
-        "status": "ready",
-        "device": "api" if _MODE == "api" else "cpu",
+        "mode":    "hybrid" if len(engines) > 1 else "single",
+        "engines": engines,
+        "status":  "ready",
+        "routing": "deepgram-first → whisper-api → local",
     }
