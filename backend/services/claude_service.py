@@ -4,6 +4,12 @@ services/claude_service.py
 All Claude API interactions for ARIA.
 Handles the interview conversation and app code generation.
 This is the brain of ARIA — all AI logic lives here.
+
+Generation pipeline (4 files total):
+  1. backend/app.py          — FastAPI backend (Claude call)
+  2. frontend/index.html     — Single-file HTML frontend (Claude call)
+  3. backend/requirements.txt — pip dependencies (generated directly)
+  4. README.md               — setup and run instructions (Claude call)
 """
 
 import json
@@ -11,7 +17,10 @@ import anthropic
 from fastapi import HTTPException
 
 from core.config import settings
-from utils.helpers import extract_json_from_text, truncate_text, normalize_language_code, is_rtl_language, get_language_name
+from utils.helpers import (
+    extract_json_from_text, truncate_text,
+    normalize_language_code, is_rtl_language, get_language_name,
+)
 
 # ── Claude client — initialized once at module load ─────────
 client = anthropic.Anthropic(api_key=settings.anthropic_api_key)
@@ -345,6 +354,73 @@ JAVASCRIPT QUALITY
 """
 
 
+# ── README GENERATION SYSTEM PROMPT ─────────────────────────
+
+README_SYSTEM = """
+You are a technical writer generating a clear, friendly README.md for a generated web application.
+
+═══════════════════════════════════════════════════════
+OUTPUT RULES — CRITICAL
+═══════════════════════════════════════════════════════
+- Output ONLY raw markdown — no explanation, no code fences wrapping the whole thing
+- Start directly with the # App Name heading
+- Be concise — the README should be readable in under 2 minutes
+- Never mention ARIA, Claude, or AI generation — the README is for the end user
+
+═══════════════════════════════════════════════════════
+REQUIRED SECTIONS — in this exact order
+═══════════════════════════════════════════════════════
+# {App Name}
+
+One sentence description of what the app does and for whom.
+
+## Features
+- Bullet list of every feature (use the exact features from the spec)
+
+## Requirements
+- Python 3.10+
+- A modern web browser (Chrome, Firefox, Safari, Edge)
+
+## Setup & Run
+
+### 1. Start the backend
+\`\`\`bash
+cd backend
+pip install -r requirements.txt
+python app.py
+\`\`\`
+The backend runs on http://localhost:8001
+
+### 2. Open the frontend
+Open `frontend/index.html` in your browser.
+That's it — the app is ready to use.
+
+## Project Structure
+\`\`\`
+backend/
+  app.py              — FastAPI backend
+  requirements.txt    — Python dependencies
+  data.db             — SQLite database (created on first run)
+frontend/
+  index.html          — Complete web interface
+README.md
+\`\`\`
+
+## Notes
+Any relevant usage notes specific to this app (data persistence, limitations, etc.)
+Keep this section short — 2-3 sentences maximum.
+
+═══════════════════════════════════════════════════════
+TONE
+═══════════════════════════════════════════════════════
+- Friendly and direct — not corporate
+- Written for a non-technical user who just wants to run their app
+- No jargon beyond what's necessary
+"""
+
+
+# ── HELPER: extract plain reply ──────────────────────────────
+
 def _extract_plain_reply(reply: str) -> str:
     """
     Extracts a plain conversational reply from Claude's response.
@@ -394,6 +470,8 @@ def _extract_plain_reply(reply: str) -> str:
 
         return reply
 
+
+# ── INTERVIEW ────────────────────────────────────────────────
 
 async def run_interview_turn(messages: list, user_input: str) -> dict:
     """
@@ -545,6 +623,7 @@ def _validate_spec(spec: dict) -> dict | None:
 async def _force_completion(messages: list, system: str) -> dict | None:
     """
     Forces spec generation after the turn limit is reached.
+    Sends a direct instruction to Claude to produce the spec JSON now.
     """
     force_messages = messages.copy()
     force_messages.append({
@@ -575,26 +654,54 @@ async def _force_completion(messages: list, system: str) -> dict | None:
         return None
 
 
+# ── GENERATION ───────────────────────────────────────────────
+
 async def generate_app_code(spec: dict) -> dict:
     """
-    Generates a complete working application from an app spec.
-    Uses two separate Claude calls — one per file — to avoid
-    token limit truncation on large applications.
-    """
-    print(f"[claude/generate] Starting generation for: {spec.get('app_name')}")
+    Generates a complete, runnable application from an app spec.
 
-    # generate both files in parallel context
+    Produces 4 files:
+      1. backend/app.py           — FastAPI backend (Claude)
+      2. frontend/index.html      — Single-file HTML frontend (Claude)
+      3. backend/requirements.txt — pip dependencies (generated directly)
+      4. README.md                — setup and run instructions (Claude)
+
+    Args:
+        spec: validated app specification from the interview
+
+    Returns:
+        dict with "files" list — each entry is {path, content}
+    """
+    app_name = spec.get("app_name", "app")
+    print(f"[claude/generate] Starting generation for: {app_name}")
+
+    # ── generate the two code files via Claude ────────────────
     backend_file  = await _generate_backend(spec)
     frontend_file = await _generate_frontend(spec)
 
-    files = [backend_file, frontend_file]
-    print(f"[claude/generate] ✓ Generated {len(files)} files successfully")
+    # ── generate requirements.txt directly — no Claude needed ─
+    requirements_file = _generate_requirements()
+
+    # ── generate README via Claude — tailored to this app ─────
+    readme_file = await _generate_readme(spec)
+
+    files = [backend_file, frontend_file, requirements_file, readme_file]
+    print(f"[claude/generate] ✓ Generated {len(files)} files for: {app_name}")
     return {"files": files}
 
 
 async def _generate_backend(spec: dict) -> dict:
     """
-    Generates the FastAPI backend file for the app.
+    Generates the FastAPI backend (backend/app.py) via Claude.
+
+    Passes data models, pages, and features explicitly so Claude
+    knows exactly what tables, routes, and endpoints to build.
+
+    Args:
+        spec: validated app specification
+
+    Returns:
+        dict with path and content
     """
     lang_name   = get_language_name(spec.get("language", "en"))
     models_json = json.dumps(spec.get("data_models", []), indent=2)
@@ -629,6 +736,7 @@ Build every route needed to fully support all features and pages listed above.
 
     content = response.content[0].text.strip()
 
+    # strip markdown fences if Claude added them
     if content.startswith("```"):
         lines   = content.split("\n")
         content = "\n".join(lines[1:-1]) if lines[-1].strip() == "```" else "\n".join(lines[1:])
@@ -639,16 +747,24 @@ Build every route needed to fully support all features and pages listed above.
 
 async def _generate_frontend(spec: dict) -> dict:
     """
-    Generates the frontend HTML file for the app.
-    Uses higher token limit and validates completeness.
+    Generates the single-file HTML frontend (frontend/index.html) via Claude.
+
+    Uses a higher token limit and validates completeness.
+    If the response is truncated, a continuation call completes it.
+
+    Args:
+        spec: validated app specification
+
+    Returns:
+        dict with path and content
     """
     lang      = spec.get("language", "en")
     is_rtl    = is_rtl_language(lang)
     lang_name = get_language_name(lang)
 
-    pages_json   = json.dumps(spec.get("pages", []), indent=2)
-    features     = "\n".join(f"  - {f}" for f in spec.get("features", []))
-    models_json  = json.dumps(spec.get("data_models", []), indent=2)
+    pages_json  = json.dumps(spec.get("pages", []), indent=2)
+    features    = "\n".join(f"  - {f}" for f in spec.get("features", []))
+    models_json = json.dumps(spec.get("data_models", []), indent=2)
 
     rtl_instruction = (
         f"RTL REQUIRED: Add dir=\"rtl\" to <html>. lang=\"{lang}\". Mirror all directional elements."
@@ -693,10 +809,8 @@ The app must be fully functional — not a mockup.
         content = "\n".join(lines[1:-1]) if lines[-1].strip() == "```" else "\n".join(lines[1:])
         content = content.strip()
 
-    # check if content is complete
-    is_complete = content.rstrip().endswith("</html>")
-
-    if not is_complete:
+    # if truncated, request continuation
+    if not content.rstrip().endswith("</html>"):
         print(f"[claude/generate] Frontend truncated — requesting completion")
 
         # ask Claude to complete the truncated file
@@ -725,3 +839,70 @@ The app must be fully functional — not a mockup.
 
     print(f"[claude/generate] Frontend: {len(content):,} chars | complete={content.rstrip().endswith('</html>')}")
     return {"path": "frontend/index.html", "content": content}
+
+
+def _generate_requirements() -> dict:
+    """
+    Generates backend/requirements.txt directly — no Claude call needed.
+
+    The backend always uses exactly these two packages.
+    Pinned to known-good versions that work together.
+
+    Returns:
+        dict with path and content
+    """
+    content = (
+        "fastapi==0.115.0\n"
+        "uvicorn==0.30.6\n"
+    )
+    print(f"[claude/generate] requirements.txt: generated directly")
+    return {"path": "backend/requirements.txt", "content": content}
+
+
+async def _generate_readme(spec: dict) -> dict:
+    """
+    Generates README.md via Claude — tailored to this specific app.
+
+    Uses the spec's app name, description, and features to produce
+    a README the end user can follow without any technical background.
+
+    Args:
+        spec: validated app specification
+
+    Returns:
+        dict with path and content
+    """
+    features = "\n".join(f"- {f}" for f in spec.get("features", []))
+    pages    = ", ".join(p["name"] for p in spec.get("pages", []))
+
+    prompt = f"""Generate a README.md for the following application.
+
+APP NAME: {spec.get("app_name")}
+DESCRIPTION: {spec.get("description")}
+PAGES: {pages}
+
+FEATURES:
+{features}
+
+Follow the system prompt instructions exactly.
+Make the README specific to this app — not generic.
+The features section must list every feature above.
+"""
+
+    response = client.messages.create(
+        model      = "claude-sonnet-4-6",
+        max_tokens = 1500,
+        system     = README_SYSTEM,
+        messages   = [{"role": "user", "content": prompt}]
+    )
+
+    content = response.content[0].text.strip()
+
+    # strip markdown fences if Claude wrapped the output
+    if content.startswith("```"):
+        lines   = content.split("\n")
+        content = "\n".join(lines[1:-1]) if lines[-1].strip() == "```" else "\n".join(lines[1:])
+        content = content.strip()
+
+    print(f"[claude/generate] README: {len(content):,} chars")
+    return {"path": "README.md", "content": content}
