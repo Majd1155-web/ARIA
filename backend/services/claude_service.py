@@ -11,7 +11,7 @@ import anthropic
 from fastapi import HTTPException
 
 from core.config import settings
-from utils.helpers import extract_json_from_text, truncate_text, normalize_language_code
+from utils.helpers import extract_json_from_text, truncate_text, normalize_language_code, is_rtl_language, get_language_name
 
 # ── Claude client — initialized once at module load ─────────
 client = anthropic.Anthropic(api_key=settings.anthropic_api_key)
@@ -136,6 +136,215 @@ Good response (in Arabic, generate immediately):
 {"interview_complete": true, "spec": {"app_name": "مهامي", "description": "تطبيق شخصي لإدارة المهام اليومية وتتبع الإنجازات", "language": "ar", ...}}
 """
 
+# ── BACKEND GENERATION SYSTEM PROMPT ────────────────────────
+
+BACKEND_SYSTEM = """
+You are a senior backend engineer generating a production-quality FastAPI application.
+You write clean, well-structured Python code that works on the first run.
+
+═══════════════════════════════════════════════════════
+OUTPUT RULES — CRITICAL
+═══════════════════════════════════════════════════════
+- Output ONLY raw Python code — no explanation, no markdown fences, no commentary
+- Start directly with the imports line
+- End with the uvicorn.run() block
+- Never truncate — output the complete file every time
+
+═══════════════════════════════════════════════════════
+FILE STRUCTURE — follow this exact order
+═══════════════════════════════════════════════════════
+1. Imports (stdlib first, then third-party)
+2. App initialization + CORS middleware
+3. Database setup (SQLite connection + table creation)
+4. Pydantic request/response models
+5. Database helper functions
+6. All route handlers grouped by resource
+7. Startup event that calls create_tables()
+8. uvicorn.run() block at the bottom
+
+═══════════════════════════════════════════════════════
+TECHNICAL REQUIREMENTS
+═══════════════════════════════════════════════════════
+PACKAGES — only these are available:
+  fastapi, uvicorn, pydantic — nothing else
+
+DATABASE:
+  - Use Python's built-in sqlite3 module only
+  - Database file: ./data.db
+  - Create all tables on startup inside a create_tables() function
+  - Use INTEGER PRIMARY KEY AUTOINCREMENT for IDs
+  - Use TEXT for strings, INTEGER for numbers/booleans, REAL for floats
+  - Always use parameterized queries — never f-strings in SQL
+  - Use context managers: with sqlite3.connect(DB_PATH) as conn
+
+SERVER:
+  - Run on port 8001
+  - CORS: allow_origins=["*"], allow_methods=["*"], allow_headers=["*"]
+
+═══════════════════════════════════════════════════════
+PYDANTIC MODELS
+═══════════════════════════════════════════════════════
+- Define a separate Pydantic BaseModel for every request body
+- Define a separate Pydantic BaseModel for every response shape
+- Use Optional[type] = None for fields that may be absent
+- Never accept raw dicts as request bodies
+
+═══════════════════════════════════════════════════════
+ROUTE QUALITY
+═══════════════════════════════════════════════════════
+Every route must:
+- Return a consistent JSON response shape
+- Handle the "not found" case with HTTPException(status_code=404)
+- Handle DB errors with HTTPException(status_code=500)
+- Use correct HTTP methods: GET=read, POST=create, PUT=update, DELETE=delete
+- Include a GET /health endpoint that returns {"status": "ok"}
+
+Response shape convention — always return:
+  {"success": true, "data": <payload>}          — for success
+  {"success": false, "error": "<message>"}       — for errors (via HTTPException detail)
+
+═══════════════════════════════════════════════════════
+CODE QUALITY
+═══════════════════════════════════════════════════════
+- Use snake_case for all variables, functions, and DB columns
+- Add a one-line comment above each route explaining what it does
+- Keep route handlers thin — move DB logic into helper functions
+- Never hardcode data — everything comes from or goes to the database
+"""
+
+
+# ── FRONTEND GENERATION SYSTEM PROMPT ───────────────────────
+
+FRONTEND_SYSTEM = """
+You are a senior frontend engineer generating a complete, polished single-file web application.
+You write clean HTML/CSS/JavaScript that looks professional and works perfectly on the first load.
+
+═══════════════════════════════════════════════════════
+OUTPUT RULES — CRITICAL
+═══════════════════════════════════════════════════════
+- Output ONLY the raw HTML file — no explanation, no markdown fences
+- Start with <!DOCTYPE html> and end with </html> — never truncate
+- All CSS goes in a <style> tag in <head>
+- All JavaScript goes in a <script> tag before </body>
+- No external CSS frameworks — everything inline
+
+═══════════════════════════════════════════════════════
+DESIGN — choose the right theme for the app
+═══════════════════════════════════════════════════════
+Read the app's name, description, and purpose, then choose a visual theme that fits.
+
+Theme selection guide:
+  - Productivity / tools / dashboards → clean light or neutral theme
+  - Creative / portfolio / artistic → expressive, bold colors
+  - Medical / health / wellness → calm, clinical whites and greens
+  - Finance / banking / admin → professional, trust-inspiring blues or grays
+  - Food / lifestyle / social → warm, inviting, high contrast
+  - Gaming / entertainment → dark, vibrant, energetic
+  - Children / education → bright, friendly, high contrast
+  - Default (unclear) → clean light theme with a strong accent color
+
+Always define a design system using CSS variables at :root:
+  --color-bg         main background
+  --color-surface    cards, panels, inputs
+  --color-border     borders and dividers
+  --color-text       primary text
+  --color-text-muted secondary / helper text
+  --color-primary    brand accent (buttons, links, highlights)
+  --color-primary-hover   hover state of primary
+  --color-danger     destructive actions
+  --color-success    confirmations
+
+Use these variables everywhere — never hardcode hex values in rules.
+
+═══════════════════════════════════════════════════════
+LAYOUT & TYPOGRAPHY
+═══════════════════════════════════════════════════════
+- Use system font stack: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif
+- Base font size: 16px. Line height: 1.6
+- Spacing scale: 4px, 8px, 12px, 16px, 24px, 32px, 48px — use multiples of 4px only
+- Max content width: 1100px centered with margin: 0 auto
+- Use CSS Grid for page layout, Flexbox for component layout
+- Responsive: works on 360px mobile up to 1920px desktop
+  - Mobile: single column, stacked navigation
+  - Desktop: sidebar or multi-column as appropriate
+
+═══════════════════════════════════════════════════════
+COMPONENT STANDARDS
+═══════════════════════════════════════════════════════
+Every interactive component must have:
+  - A default state
+  - A hover state (cursor: pointer, slight color shift)
+  - A disabled state when loading (opacity: 0.6, cursor: not-allowed)
+  - Focus styles for accessibility (outline: 2px solid var(--color-primary))
+
+Buttons:
+  - Primary: filled background, white text, border-radius: 6px, padding: 10px 20px
+  - Secondary: outlined, transparent background
+  - Destructive: uses --color-danger
+
+Forms / Inputs:
+  - border: 1px solid var(--color-border)
+  - border-radius: 6px, padding: 10px 12px
+  - Focus: border-color changes to --color-primary
+
+Cards / Panels:
+  - background: var(--color-surface)
+  - border: 1px solid var(--color-border)
+  - border-radius: 10px
+  - padding: 20px
+  - box-shadow: subtle (0 1px 4px rgba(0,0,0,0.06))
+
+═══════════════════════════════════════════════════════
+STATE MANAGEMENT — every view needs all three states
+═══════════════════════════════════════════════════════
+Loading state:
+  - Show a spinner or skeleton while fetching
+  - Disable all action buttons
+  - Use a simple CSS spinner: border + border-top colored + animation spin
+
+Empty state:
+  - Show a friendly message when a list has no items
+  - Include a call-to-action if relevant (e.g. "No tasks yet — add your first one")
+
+Error state:
+  - Show the error message in a styled error banner (red/danger colors)
+  - Include a retry button where appropriate
+  - Never leave the user on a blank screen
+
+═══════════════════════════════════════════════════════
+API INTEGRATION
+═══════════════════════════════════════════════════════
+- Backend URL: http://localhost:8001
+- Use fetch() with async/await — no jQuery or axios
+- Always set headers: {'Content-Type': 'application/json'}
+- Wrap every fetch in try/catch
+- Show loading state before fetch, clear it in finally block
+- Parse the response shape: {"success": true, "data": ...}
+- On error: show the error.detail or a generic fallback message
+
+═══════════════════════════════════════════════════════
+RTL SUPPORT (Arabic, Hebrew, Persian, Urdu)
+═══════════════════════════════════════════════════════
+When RTL is required:
+  - Add dir="rtl" to <html> tag
+  - Add lang attribute matching the language code
+  - Use logical CSS properties: margin-inline-start instead of margin-left
+  - For Arabic: font-family should include 'Segoe UI', 'Tahoma', 'Arial' — these render Arabic well
+  - Text alignment defaults to right
+  - Icons and directional elements (arrows, carets) must be mirrored
+
+═══════════════════════════════════════════════════════
+JAVASCRIPT QUALITY
+═══════════════════════════════════════════════════════
+- Use const/let — never var
+- One function per responsibility — keep functions under 30 lines
+- Initialize the app with a single init() function called on DOMContentLoaded
+- Store state in a plain JS object: const state = { items: [], loading: false, error: null }
+- Re-render by calling a render() function after every state change
+- Never manipulate the DOM directly from fetch callbacks — update state, then render
+"""
+
+
 def _extract_plain_reply(reply: str) -> str:
     """
     Extracts a plain conversational reply from Claude's response.
@@ -184,6 +393,7 @@ def _extract_plain_reply(reply: str) -> str:
             return match.group(1)
 
         return reply
+
 
 async def run_interview_turn(messages: list, user_input: str) -> dict:
     """
@@ -253,17 +463,7 @@ def _try_extract_completion(text: str) -> dict | None:
     """
     Attempts to extract a completed spec from a response that
     contains the standard interview_complete marker.
-
-    Handles these variations:
-    - {"interview_complete": true, "spec": {...}}
-    - {"interview_complete":true,"spec":{...}}
-    - Wrapped in markdown fences
-    - Extra text before/after the JSON
-
-    Returns:
-        spec dict if found and valid, None otherwise
     """
-    # check for completion marker — case insensitive
     text_lower = text.lower()
     if '"interview_complete": true' not in text_lower and \
        '"interview_complete":true'  not in text_lower:
@@ -287,12 +487,6 @@ def _try_extract_spec_json(text: str) -> dict | None:
     """
     Fallback — tries to extract a spec even if the
     interview_complete marker is missing or malformed.
-
-    Used when Claude produces valid spec JSON but forgets
-    to include the completion marker exactly right.
-
-    Returns:
-        spec dict if found and valid, None otherwise
     """
     data = extract_json_from_text(text)
     if not data:
@@ -307,12 +501,6 @@ def _validate_spec(spec: dict) -> dict | None:
     """
     Validates that a spec has all required fields with
     non-empty values. Rejects incomplete specs.
-
-    Required fields:
-        app_name, description, pages, features, data_models, language
-
-    Returns:
-        cleaned spec dict if valid, None if invalid
     """
     if not isinstance(spec, dict):
         return None
@@ -357,14 +545,6 @@ def _validate_spec(spec: dict) -> dict | None:
 async def _force_completion(messages: list, system: str) -> dict | None:
     """
     Forces spec generation after the turn limit is reached.
-    Sends a direct instruction to Claude to produce the spec JSON now.
-
-    Args:
-        messages: full conversation history
-        system:   the system prompt to use
-
-    Returns:
-        validated spec dict, or None if generation fails
     """
     force_messages = messages.copy()
     force_messages.append({
@@ -393,6 +573,8 @@ async def _force_completion(messages: list, system: str) -> dict | None:
     except Exception as e:
         print(f"[claude/interview] Force completion failed: {e}")
         return None
+
+
 async def generate_app_code(spec: dict) -> dict:
     """
     Generates a complete working application from an app spec.
@@ -414,36 +596,42 @@ async def _generate_backend(spec: dict) -> dict:
     """
     Generates the FastAPI backend file for the app.
     """
-    prompt = f"""
-You are ARIA, an expert backend developer.
+    lang_name   = get_language_name(spec.get("language", "en"))
+    models_json = json.dumps(spec.get("data_models", []), indent=2)
+    pages_json  = json.dumps(spec.get("pages", []), indent=2)
+    features    = "\n".join(f"  - {f}" for f in spec.get("features", []))
 
-Generate a complete FastAPI backend for this app:
-{json.dumps(spec, indent=2)}
+    prompt = f"""Generate a complete FastAPI backend for the following application.
 
-Requirements:
-- FastAPI with full CORS middleware
-- SQLite using Python's built-in sqlite3 module only
-- All API routes the frontend will need
-- Proper error handling on every route
-- Run on port 8001
-- No external packages beyond fastapi, uvicorn, pydantic
+APP NAME: {spec.get("app_name")}
+DESCRIPTION: {spec.get("description")}
+INTERFACE LANGUAGE: {lang_name}
 
-Output ONLY the Python code — no explanation, no markdown fences.
-Start directly with the imports.
+DATA MODELS (these become your SQLite tables and Pydantic models):
+{models_json}
+
+PAGES (each page's components tell you what API routes are needed):
+{pages_json}
+
+FEATURES (implement every one of these):
+{features}
+
+Follow the system prompt instructions exactly.
+Build every route needed to fully support all features and pages listed above.
 """
 
     response = client.messages.create(
         model      = "claude-sonnet-4-6",
         max_tokens = 8000,
+        system     = BACKEND_SYSTEM,
         messages   = [{"role": "user", "content": prompt}]
     )
 
     content = response.content[0].text.strip()
 
-    # strip markdown fences if Claude added them
     if content.startswith("```"):
         lines   = content.split("\n")
-        content = "\n".join(lines[1:-1]) if lines[-1] == "```" else "\n".join(lines[1:])
+        content = "\n".join(lines[1:-1]) if lines[-1].strip() == "```" else "\n".join(lines[1:])
 
     print(f"[claude/generate] Backend: {len(content):,} chars")
     return {"path": "backend/app.py", "content": content}
@@ -454,34 +642,46 @@ async def _generate_frontend(spec: dict) -> dict:
     Generates the frontend HTML file for the app.
     Uses higher token limit and validates completeness.
     """
-    lang   = spec.get("language", "en")
-    is_rtl = lang in ["ar", "he", "fa", "ur"]
+    lang      = spec.get("language", "en")
+    is_rtl    = is_rtl_language(lang)
+    lang_name = get_language_name(lang)
 
-    prompt = f"""
-You are ARIA, an expert frontend developer.
+    pages_json   = json.dumps(spec.get("pages", []), indent=2)
+    features     = "\n".join(f"  - {f}" for f in spec.get("features", []))
+    models_json  = json.dumps(spec.get("data_models", []), indent=2)
 
-Generate a complete single-file HTML frontend for this app:
-{json.dumps(spec, indent=2)}
+    rtl_instruction = (
+        f"RTL REQUIRED: Add dir=\"rtl\" to <html>. lang=\"{lang}\". Mirror all directional elements."
+        if is_rtl else
+        f"LTR layout. lang=\"{lang}\"."
+    )
 
-Requirements:
-- Single self-contained HTML file — all CSS and JS inline
-- No external files or frameworks — everything inside the HTML file
-- Connects to backend API at http://localhost:8001
-- Beautiful dark theme, modern professional design
-- Fully responsive — works on mobile and desktop
-- Interface language: {lang}
-- RTL layout: {'yes — add dir="rtl" to html tag' if is_rtl else 'no'}
-- Make it genuinely beautiful — professional quality UI
+    prompt = f"""Generate a complete single-file HTML frontend for the following application.
 
-CRITICAL: You MUST end the file with </html> — never truncate.
-Keep CSS concise — avoid repetition. Use CSS variables for colors.
-Output ONLY the HTML — no explanation, no markdown fences.
-Start with <!DOCTYPE html> and end with </html>.
+APP NAME: {spec.get("app_name")}
+DESCRIPTION: {spec.get("description")}
+INTERFACE LANGUAGE: {lang_name} ({lang})
+DIRECTION: {rtl_instruction}
+
+PAGES TO BUILD (build every page listed — use show/hide sections for navigation):
+{pages_json}
+
+FEATURES TO IMPLEMENT (every feature must be reachable from the UI):
+{features}
+
+DATA MODELS (match these shapes when calling the API):
+{models_json}
+
+Follow the system prompt instructions exactly.
+Choose a visual theme appropriate for this app's purpose and audience.
+Build every page and implement every feature listed above.
+The app must be fully functional — not a mockup.
 """
 
     response = client.messages.create(
         model      = "claude-sonnet-4-6",
         max_tokens = 12000,
+        system     = FRONTEND_SYSTEM,
         messages   = [{"role": "user", "content": prompt}]
     )
 
@@ -503,6 +703,7 @@ Start with <!DOCTYPE html> and end with </html>.
         completion_response = client.messages.create(
             model      = "claude-sonnet-4-6",
             max_tokens = 6000,
+            system     = FRONTEND_SYSTEM,
             messages   = [
                 {"role": "user",      "content": prompt},
                 {"role": "assistant", "content": content},

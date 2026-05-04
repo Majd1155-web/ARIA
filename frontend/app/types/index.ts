@@ -5,13 +5,21 @@
 
 export type Stage =
   | 'idle'
-  | 'recording'            // recording from hero screen
-  | 'interview-recording'  // recording from interview screen
+  | 'recording'
+  | 'interview-recording'
   | 'transcribing'
   | 'interviewing'
   | 'generating'
   | 'done'
   | 'error'
+
+export interface LanguageOption {
+  code:   string
+  name:   string
+  native: string
+  flag:   string
+  rtl:    boolean
+}
 
 export interface Message {
   role:      'user' | 'aria'

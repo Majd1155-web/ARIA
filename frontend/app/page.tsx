@@ -30,15 +30,16 @@ import { InterviewStage }  from '@/app/components/interview/InterviewStage'
 import { GeneratingStage } from '@/app/components/interview/GeneratingStage'
 import { DoneStage }       from '@/app/components/interview/DoneStage'
 
-import type { GeneratedFile, InterviewResponse } from '@/app/types'
+import type { GeneratedFile, InterviewResponse, LanguageOption } from '@/app/types'
 
 export default function Home() {
   // ── global state ──────────────────────────────────────────
   const {
     stage, messages, spec, generatedFiles, error, isTyping,
+    selectedLanguage,
     setStage, setSessionId, addMessage, setTranscript,
-    setLanguage, setSpec, setGeneratedFiles, setAppId,
-    setError, setIsTyping, reset,
+    setLanguage, setSelectedLanguage, setSpec, setGeneratedFiles,
+    setAppId, setError, setIsTyping, reset,
   } = useARIAStore()
 
   // ── local state ───────────────────────────────────────────
@@ -54,7 +55,18 @@ export default function Home() {
     stopRecording,
   } = useMicrophone()
 
-  // ── generate app ─────────────────────────────────────────
+  // ── language selection ────────────────────────────────────
+  // Reads from store — falls back to 'en' if user somehow skips selection
+  const getLanguageCode = useCallback((): string => {
+    return useARIAStore.getState().selectedLanguage?.code ?? 'en'
+  }, [])
+
+  const handleLanguageSelect = useCallback((lang: LanguageOption) => {
+    setSelectedLanguage(lang)
+    setLanguage(lang.code)
+  }, [setSelectedLanguage, setLanguage])
+
+  // ── generate app ──────────────────────────────────────────
   const handleGenerate = useCallback(async (sid: string) => {
     try {
       const res = await generateApp(sid)
@@ -107,20 +119,20 @@ export default function Home() {
   ])
 
   // ── mic handler ───────────────────────────────────────────
- const handleMicPress = useCallback(async () => {
+  const handleMicPress = useCallback(async () => {
     if (isRecordingRef.current) {
-      // read state BEFORE stopping — stage is still 'recording'
-      // so we need to know what stage we were in before recording started
-      const curSession = useARIAStore.getState().sessionId
+      // read state BEFORE stopping
+      const curSession  = useARIAStore.getState().sessionId
       const isFirstTurn = curSession === null
+      const lang        = getLanguageCode()
 
       const blob = await stopRecording()
       setStage('transcribing')
 
       try {
         if (isFirstTurn) {
-          // no session exists yet — this is the first message
-          const res = await startInterview(blob)
+          // no session yet — first message
+          const res = await startInterview(blob, lang)
           addMessage({
             role:      'user',
             content:   res.transcribed,
@@ -130,7 +142,7 @@ export default function Home() {
           await processResponse(res, true)
         } else {
           // session exists — continue the interview
-          const res = await continueInterview(curSession, blob)
+          const res = await continueInterview(curSession, blob, lang)
           addMessage({
             role:      'user',
             content:   res.transcribed,
@@ -150,24 +162,24 @@ export default function Home() {
         setIsTyping(false)
       }
     } else {
-    // start recording — use different stage depending on context
-    const curSession = useARIAStore.getState().sessionId
-    await startRecording()
-    // if session exists we're in interview — stay on interview screen
-    setStage(curSession ? 'interview-recording' : 'recording')
+      // start recording
+      const curSession = useARIAStore.getState().sessionId
+      await startRecording()
+      setStage(curSession ? 'interview-recording' : 'recording')
     }
   }, [
-    isRecordingRef, stopRecording, startRecording,
+    isRecordingRef, stopRecording, startRecording, getLanguageCode,
     setStage, setError, setIsTyping, addMessage, processResponse,
   ])
 
   // ── text handler ──────────────────────────────────────────
   const handleTextSubmit = useCallback(async () => {
-    const text       = textInput.trim()
+    const text = textInput.trim()
     if (!text) return
 
     const curStage   = useARIAStore.getState().stage
     const curSession = useARIAStore.getState().sessionId
+    const lang       = getLanguageCode()
 
     setTextInput('')
     addMessage({ role: 'user', content: text, timestamp: new Date() })
@@ -178,15 +190,15 @@ export default function Home() {
     setIsTyping(true)
 
     try {
-      if (curStage === 'idle' || curStage === 'interviewing' && !curSession) {
-        const res = await startInterviewText(text)
+      if (curStage === 'idle' || (curStage === 'interviewing' && !curSession)) {
+        const res = await startInterviewText(text, lang)
         await processResponse(res, true)
       } else if (curStage === 'interviewing' && curSession) {
-        const res = await continueInterviewText(curSession, text)
+        const res = await continueInterviewText(curSession, text, lang)
         await processResponse({ ...res, session_id: curSession }, false)
       } else {
-        // idle stage via text — treat as first message
-        const res = await startInterviewText(text)
+        // fallback — treat as first message
+        const res = await startInterviewText(text, lang)
         await processResponse(res, true)
       }
     } catch (e) {
@@ -200,7 +212,7 @@ export default function Home() {
       setIsTyping(false)
     }
   }, [
-    textInput, setStage, setIsTyping,
+    textInput, getLanguageCode, setStage, setIsTyping,
     setError, addMessage, processResponse,
   ])
 
@@ -258,6 +270,8 @@ export default function Home() {
                 micError={micError}
                 micErrorMessage={micErrorMessage}
                 textInput={textInput}
+                selectedLanguage={selectedLanguage}
+                onLanguageSelect={handleLanguageSelect}
                 onMicPress={handleMicPress}
                 onTextChange={setTextInput}
                 onTextSubmit={handleTextSubmit}
