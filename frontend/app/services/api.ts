@@ -4,7 +4,12 @@
  */
 
 import { API_BASE_URL } from '@/app/constants'
-import type { InterviewResponse, GenerateResponse } from '@/app/types'
+import type {
+  InterviewResponse,
+  GenerateResponse,
+  AppSummary,
+  StoredApp,
+} from '@/app/types'
 
 async function apiFetch<T>(path: string, options: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE_URL}${path}`, options)
@@ -59,4 +64,30 @@ export async function continueInterviewText(sessionId: string, text: string, lan
 
 export async function generateApp(sessionId: string): Promise<GenerateResponse> {
   return apiFetch<GenerateResponse>(`/interview/generate/${sessionId}`, { method: 'POST' })
+}
+
+// ── App Storage ──────────────────────────────────────────────
+
+/**
+ * Fetches the list of all generated apps — summary only, no files.
+ * Used to populate the My Apps panel.
+ */
+export async function listApps(limit = 20): Promise<{ apps: AppSummary[]; count: number }> {
+  return apiFetch(`/apps?limit=${limit}`, { method: 'GET' })
+}
+
+/**
+ * Fetches a single app by ID including full spec and all files.
+ * Called when the user clicks an app card to re-open it.
+ */
+export async function getApp(appId: string): Promise<StoredApp> {
+  return apiFetch(`/apps/${appId}`, { method: 'GET' })
+}
+
+/**
+ * Soft-deletes an app — it disappears from the list but
+ * is not permanently removed from the database.
+ */
+export async function deleteApp(appId: string): Promise<{ deleted: boolean; app_id: string; app_name: string }> {
+  return apiFetch(`/apps/${appId}`, { method: 'DELETE' })
 }

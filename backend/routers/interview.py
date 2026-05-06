@@ -421,8 +421,22 @@ async def continue_interview_text(
 
 @router.post("/generate/{session_id}")
 async def generate(session_id: str):
-    """Triggers code generation from a completed interview session."""
+    """
+    Triggers code generation from a completed interview session.
+
+    Flow:
+    1. Load the completed session and validate its spec
+    2. Generate all app files via Claude
+    3. Save the generated app to the database
+    4. Link the interview session back to the created app
+       so the two records are permanently connected
+    5. Return the app ID, files, and spec to the frontend
+
+    The session → app link (step 4) is what makes retrieval
+    possible later — without it the app exists but is orphaned.
+    """
     try:
+        # ── Step 1: load session ──────────────────────────────
         db = SessionLocal()
         try:
             sess = _get_session(db, session_id)
@@ -430,18 +444,18 @@ async def generate(session_id: str):
             if not sess.spec:
                 raise SessionIncompleteError(session_id)
 
-            # read everything before any async calls
+            # read all fields before closing db — async calls follow
             spec     = dict(sess.spec)
             language = sess.language or "en"
-
         finally:
             db.close()
 
         print(f"[interview/generate] Generating: {spec.get('app_name')}")
 
+        # ── Step 2: generate all files via Claude ─────────────
         result = await generate_app_code(spec)
 
-        # save generated app
+        # ── Step 3: save generated app to database ────────────
         db2 = SessionLocal()
         try:
             app = ARIAApp(
@@ -452,13 +466,28 @@ async def generate(session_id: str):
                 language    = language,
             )
             db2.add(app)
+            db2.flush()      # assigns app.id without committing yet
+            app_id = app.id  # capture ID before commit closes the object
+
+            # ── Step 4: link session → app ────────────────────
+            # Update the InterviewSession to point at the ARIAApp
+            # that was generated from it. This creates the permanent
+            # connection between conversation history and generated output.
+            session_record = db2.query(InterviewSession).filter(
+                InterviewSession.id == session_id
+            ).first()
+
+            if session_record:
+                session_record.app_id = app_id
+
             db2.commit()
-            app_id = app.id
         finally:
             db2.close()
 
-        print(f"[interview/generate] ✓ App ID: {app_id}")
+        print(f"[interview/generate] ✓ App saved: {app_id[:8]} | "
+              f"Session linked: {session_id[:8]} → {app_id[:8]}")
 
+        # ── Step 5: return to frontend ────────────────────────
         return {
             "app_id": app_id,
             "files":  result["files"],
@@ -470,3 +499,4 @@ async def generate(session_id: str):
     except Exception as e:
         traceback.print_exc()
         raise GenerationError(str(e))
+    

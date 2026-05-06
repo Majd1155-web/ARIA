@@ -12,6 +12,7 @@ export type Stage =
   | 'generating'
   | 'done'
   | 'error'
+  | 'apps'   // new — My Apps panel is open
 
 export interface LanguageOption {
   code:   string
@@ -78,4 +79,40 @@ export interface ARIAError {
   message:    string
   request_id: string
   details?:   Record<string, unknown>
+}
+
+// ── App Storage Types ────────────────────────────────────────
+
+/**
+ * Lightweight app summary returned by GET /apps.
+ * Does not include files or full spec — only metadata
+ * needed to render a card in the apps list.
+ */
+export interface AppSummary {
+  app_id:      string
+  app_name:    string
+  description: string
+  language:    string
+  version:     number
+  file_count:  number
+  created_at:  string | null
+  updated_at:  string | null
+}
+
+/**
+ * Full app returned by GET /apps/{app_id}.
+ * Includes complete spec and all generated files.
+ * Used when the user opens a previously generated app.
+ */
+export interface StoredApp {
+  app_id:      string
+  app_name:    string
+  description: string
+  language:    string
+  version:     number
+  spec:        AppSpec
+  files:       GeneratedFile[]
+  file_count:  number
+  created_at:  string | null
+  updated_at:  string | null
 }

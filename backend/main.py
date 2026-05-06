@@ -22,7 +22,7 @@ from core.errors import (
     http_exception_handler,
     unhandled_exception_handler,
 )
-from routers import interview, transcribe
+from routers import interview, transcribe, apps
 
 
 
@@ -198,10 +198,10 @@ app.add_exception_handler(Exception,        unhandled_exception_handler)
 # ── ROUTERS ─────────────────────────────────────────────────
 app.include_router(interview.router)
 app.include_router(transcribe.router)
+app.include_router(apps.router)
 
 # Future routers — uncomment as each phase is built:
 # from routers import apps, auth, generate, refine
-# app.include_router(apps.router)
 # app.include_router(auth.router)
 # app.include_router(generate.router)
 # app.include_router(refine.router)

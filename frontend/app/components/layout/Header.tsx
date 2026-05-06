@@ -1,11 +1,18 @@
 /**
  * components/layout/Header.tsx
- * Responsive ARIA header with brand mark.
+ * Responsive ARIA header with brand mark and My Apps button.
  */
 
 'use client'
 
-export function Header() {
+import { LayoutGrid } from 'lucide-react'
+
+interface HeaderProps {
+  /** Called when the user clicks My Apps — parent handles the panel */
+  onAppsClick?: () => void
+}
+
+export function Header({ onAppsClick }: HeaderProps) {
   return (
     <header className="
       flex items-center gap-2 sm:gap-3
@@ -42,6 +49,26 @@ export function Header() {
         <span className="hidden sm:inline">Adaptive Reality Intelligence Architect</span>
         <span className="sm:hidden">AI App Builder</span>
       </span>
+
+      {/* My Apps button */}
+      {onAppsClick && (
+        <button
+          onClick={onAppsClick}
+          className="
+            flex items-center gap-1.5
+            px-3 py-1.5 rounded-lg
+            bg-white/5 hover:bg-white/10
+            border border-white/10 hover:border-white/20
+            text-white/50 hover:text-white/80
+            text-xs font-medium
+            transition-all duration-200
+            flex-shrink-0
+          "
+        >
+          <LayoutGrid className="w-3.5 h-3.5" />
+          <span className="hidden sm:inline">My Apps</span>
+        </button>
+      )}
     </header>
   )
 }

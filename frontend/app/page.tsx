@@ -1,7 +1,7 @@
 /**
  * app/page.tsx
  * ARIA pipeline orchestrator — connects components, no UI logic here.
- * All UI lives in components/interview/.
+ * All UI lives in components/interview/ and components/apps/.
  */
 
 'use client'
@@ -29,8 +29,14 @@ import { HeroStage }       from '@/app/components/interview/HeroStage'
 import { InterviewStage }  from '@/app/components/interview/InterviewStage'
 import { GeneratingStage } from '@/app/components/interview/GeneratingStage'
 import { DoneStage }       from '@/app/components/interview/DoneStage'
+import { AppsPanel }       from '@/app/components/apps/AppsPanel'
 
-import type { GeneratedFile, InterviewResponse, LanguageOption } from '@/app/types'
+import type {
+  GeneratedFile,
+  InterviewResponse,
+  LanguageOption,
+  StoredApp,
+} from '@/app/types'
 
 export default function Home() {
   // ── global state ──────────────────────────────────────────
@@ -43,7 +49,8 @@ export default function Home() {
   } = useARIAStore()
 
   // ── local state ───────────────────────────────────────────
-  const [textInput, setTextInput] = useState('')
+  const [textInput,      setTextInput]      = useState('')
+  const [appsOpen,       setAppsOpen]       = useState(false)
 
   // ── microphone ────────────────────────────────────────────
   const {
@@ -65,6 +72,19 @@ export default function Home() {
     setSelectedLanguage(lang)
     setLanguage(lang.code)
   }, [setSelectedLanguage, setLanguage])
+
+  // ── apps panel ────────────────────────────────────────────
+
+  // Opens a previously generated app directly into the Done screen.
+  // Loads the full spec and files from the StoredApp into global state,
+  // then switches the stage to 'done' so DoneStage renders immediately.
+  const handleOpenStoredApp = useCallback((app: StoredApp) => {
+    setSpec(app.spec)
+    setGeneratedFiles(app.files)
+    setAppId(app.app_id)
+    setAppsOpen(false)
+    setStage('done')
+  }, [setSpec, setGeneratedFiles, setAppId, setStage])
 
   // ── generate app ──────────────────────────────────────────
   const handleGenerate = useCallback(async (sid: string) => {
@@ -95,7 +115,7 @@ export default function Home() {
     }
 
     if (res.done && res.spec) {
-      // interview complete — move to generation
+      // interview is complete and ARIA has returned the final spec — move to generating stage and kick off generation
       setSpec(res.spec)
       addMessage({
         role:      'aria',
@@ -105,7 +125,7 @@ export default function Home() {
       setStage('generating')
       await handleGenerate(res.session_id)
     } else if (res.reply) {
-      // ARIA has a follow-up question
+      // ARIA's reply to the user's latest message — add to chat and stay in interviewing stage
       addMessage({
         role:      'aria',
         content:   res.reply,
@@ -121,7 +141,7 @@ export default function Home() {
   // ── mic handler ───────────────────────────────────────────
   const handleMicPress = useCallback(async () => {
     if (isRecordingRef.current) {
-      // read state BEFORE stopping
+      // stop recording and send to backend
       const curSession  = useARIAStore.getState().sessionId
       const isFirstTurn = curSession === null
       const lang        = getLanguageCode()
@@ -131,32 +151,20 @@ export default function Home() {
 
       try {
         if (isFirstTurn) {
-          // no session yet — first message
+          // no session yet — start the interview
           const res = await startInterview(blob, lang)
-          addMessage({
-            role:      'user',
-            content:   res.transcribed,
-            timestamp: new Date(),
-          })
+          addMessage({ role: 'user', content: res.transcribed, timestamp: new Date() })
           setIsTyping(true)
           await processResponse(res, true)
         } else {
           // session exists — continue the interview
           const res = await continueInterview(curSession, blob, lang)
-          addMessage({
-            role:      'user',
-            content:   res.transcribed,
-            timestamp: new Date(),
-          })
+          addMessage({ role: 'user', content: res.transcribed, timestamp: new Date() })
           setIsTyping(true)
           await processResponse({ ...res, session_id: curSession }, false)
         }
       } catch (e) {
-        setError(
-          e instanceof Error
-            ? e.message
-            : 'Something went wrong. Please try again.'
-        )
+        setError(e instanceof Error ? e.message : 'Something went wrong. Please try again.')
         setStage('error')
       } finally {
         setIsTyping(false)
@@ -202,11 +210,7 @@ export default function Home() {
         await processResponse(res, true)
       }
     } catch (e) {
-      setError(
-        e instanceof Error
-          ? e.message
-          : 'Something went wrong. Please try again.'
-      )
+      setError(e instanceof Error ? e.message : 'Something went wrong. Please try again.')
       setStage('error')
     } finally {
       setIsTyping(false)
@@ -232,7 +236,19 @@ export default function Home() {
   // ── render ────────────────────────────────────────────────
   return (
     <div className="min-h-screen flex flex-col bg-[#080810]">
-      <Header />
+
+      {/* header — always visible, passes apps handler */}
+      <Header onAppsClick={() => setAppsOpen(true)} />
+
+      {/* My Apps slide-in panel */}
+      <AnimatePresence>
+        {appsOpen && (
+          <AppsPanel
+            onOpenApp={handleOpenStoredApp}
+            onClose={() => setAppsOpen(false)}
+          />
+        )}
+      </AnimatePresence>
 
       {/* ambient background glows */}
       <div className="fixed inset-0 pointer-events-none overflow-hidden -z-10">
@@ -280,10 +296,7 @@ export default function Home() {
 
             {/* transcribing — show spinner */}
             {stage === 'transcribing' && (
-              <LoadingSpinner
-                key="transcribing"
-                message={COPY.TRANSCRIBING}
-              />
+              <LoadingSpinner key="transcribing" message={COPY.TRANSCRIBING} />
             )}
 
             {/* interviewing OR recording from interview — stay on chat */}
@@ -304,10 +317,7 @@ export default function Home() {
 
             {/* generating — show spinner with app name */}
             {stage === 'generating' && (
-              <GeneratingStage
-                key="generating"
-                spec={spec}
-              />
+              <GeneratingStage key="generating" spec={spec} />
             )}
 
             {/* done — show results */}
