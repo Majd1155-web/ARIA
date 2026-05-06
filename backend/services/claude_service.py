@@ -6,15 +6,16 @@ Handles the interview conversation and app code generation.
 This is the brain of ARIA — all AI logic lives here.
 
 Generation pipeline (4 files total):
-  1. backend/app.py          — FastAPI backend (Claude call)
-  2. frontend/index.html     — Single-file HTML frontend (Claude call)
+  1. backend/app.py           — FastAPI backend (Claude call)
+  2. frontend/index.html      — Single-file HTML frontend (Claude call)
   3. backend/requirements.txt — pip dependencies (generated directly)
-  4. README.md               — setup and run instructions (Claude call)
+  4. README.md                — setup and run instructions (Claude call)
 """
 
+import re
 import json
+import time
 import anthropic
-from fastapi import HTTPException
 
 from core.config import settings
 from utils.helpers import (
@@ -24,6 +25,65 @@ from utils.helpers import (
 
 # ── Claude client — initialized once at module load ─────────
 client = anthropic.Anthropic(api_key=settings.anthropic_api_key)
+
+# ── RETRY LOGIC ──────────────────────────────────────────────
+
+# Anthropic error status codes that are safe to retry.
+# 429 = rate limit, 529 = overloaded — both are transient.
+# 400/401/403 are permanent failures — never retry these.
+_RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 529}
+
+# Seconds to wait between retry attempts — exponential backoff.
+_RETRY_DELAYS = [2, 5]  # attempt 1 waits 2s, attempt 2 waits 5s
+
+
+def _call_claude_with_retry(**kwargs) -> anthropic.types.Message:
+    """
+    Calls the Claude API with automatic retry on transient failures.
+
+    Retries up to 3 times total (1 original + 2 retries) with
+    exponential backoff between attempts. Only retries on known
+    transient errors — permanent failures (bad key, invalid request)
+    raise immediately without retrying.
+
+    Args:
+        **kwargs: passed directly to client.messages.create()
+
+    Returns:
+        anthropic Message object on success
+
+    Raises:
+        anthropic.APIStatusError: if all retries fail or error is permanent
+        anthropic.APIConnectionError: if network is unreachable after retries
+    """
+    last_error = None
+
+    for attempt in range(3):
+        try:
+            return client.messages.create(**kwargs)
+
+        except anthropic.APIStatusError as e:
+            last_error = e
+            # permanent errors — never retry, raise immediately
+            if e.status_code not in _RETRYABLE_STATUS_CODES:
+                raise
+            # transient — wait and retry if attempts remain
+            if attempt < len(_RETRY_DELAYS):
+                wait = _RETRY_DELAYS[attempt]
+                print(f"[claude/retry] HTTP {e.status_code} on attempt "
+                      f"{attempt + 1}/3 — retrying in {wait}s")
+                time.sleep(wait)
+
+        except anthropic.APIConnectionError as e:
+            last_error = e
+            if attempt < len(_RETRY_DELAYS):
+                wait = _RETRY_DELAYS[attempt]
+                print(f"[claude/retry] Connection error on attempt "
+                      f"{attempt + 1}/3 — retrying in {wait}s")
+                time.sleep(wait)
+
+    print(f"[claude/retry] All 3 attempts failed")
+    raise last_error
 
 # ── INTERVIEW SYSTEM PROMPT ──────────────────────────────────
 
@@ -419,6 +479,111 @@ TONE
 """
 
 
+# ── OUTPUT CLEANING ──────────────────────────────────────────
+
+def _clean_code_output(raw: str, file_type: str) -> str:
+    """
+    Robustly cleans Claude's raw output for a generated file.
+
+    Claude frequently adds noise around the actual code — this function
+    strips all of it and returns only the clean, runnable content.
+
+    Handles all known Claude output patterns:
+      - Fences starting on line 1:   ```python\\ncode\\n```
+      - Fences after preamble text:  "Here is your app:\\n```html\\ncode\\n```"
+      - Language-tagged fences:      ```python, ```html, ```javascript, ```bash
+      - Untagged fences:             ```\\ncode\\n```
+      - Unclosed fences:             ``` with no closing fence
+      - Trailing explanation text:   code\\n```\\nThis app does X...
+      - BOM and invisible Unicode:   \\ufeff and similar at start
+      - Excess leading/trailing whitespace
+
+    Args:
+        raw:       raw string from Claude API response
+        file_type: "python" | "html" | "markdown"
+                   used to find the correct content start marker
+                   when no fence is present
+
+    Returns:
+        clean string ready to write to disk
+    """
+    if not raw:
+        return raw
+
+    # ── Step 1: strip BOM and invisible Unicode ───────────────
+    # Claude occasionally prefixes responses with a UTF-8 BOM or
+    # zero-width characters that break Python imports and HTML parsing
+    text = raw.lstrip('\ufeff\u200b\u200c\u200d\ufffe')
+
+    # ── Step 2: extract content from inside a fence ───────────
+    # Match the FIRST fence block regardless of language tag.
+    # Pattern: opening ``` optionally followed by a language word,
+    # then a newline, then everything up to the closing ```.
+    # The closing ``` may be followed by trailing explanation text.
+    fence_pattern = re.compile(
+        r'```[a-zA-Z]*\n(.*?)(?:```|$)',
+        re.DOTALL
+    )
+    match = fence_pattern.search(text)
+    if match:
+        text = match.group(1)
+    else:
+        # No fence found — Claude gave raw output (ideal) or partial fence.
+        # Strip any lone ``` lines that are opening fences without closing.
+        text = re.sub(r'^```[a-zA-Z]*\s*\n?', '', text, flags=re.MULTILINE)
+        text = re.sub(r'\n```\s*$', '', text)
+
+    # ── Step 3: strip preamble prose before the real content ──
+    # Even after fence extraction, Claude sometimes prepends
+    # a sentence like "Here is the FastAPI backend:" or
+    # "Below is the complete HTML file for your app."
+    # We find the real start of the content by file type.
+    if file_type == "python":
+        # Python files always start with an import or a comment
+        python_start = re.search(r'^(import |from |#)', text, re.MULTILINE)
+        if python_start:
+            text = text[python_start.start():]
+
+    elif file_type == "html":
+        # HTML files always start with <!DOCTYPE or <html
+        html_start = re.search(r'<!DOCTYPE|<html', text, re.IGNORECASE)
+        if html_start:
+            text = text[html_start.start():]
+
+    elif file_type == "markdown":
+        # README files always start with a # heading
+        md_start = re.search(r'^#', text, re.MULTILINE)
+        if md_start:
+            text = text[md_start.start():]
+
+    # ── Step 4: strip trailing explanation after the content ──
+    # Claude sometimes appends a sentence after the closing fence
+    # or after the last line of code. Strip anything after the
+    # natural end of each file type.
+    if file_type == "python":
+        # Python files end with the uvicorn.run() block.
+        # Find the last uvicorn.run( line and cut after it.
+        last_run = text.rfind("uvicorn.run(")
+        if last_run != -1:
+            # find end of that line
+            end_of_line = text.find("\n", last_run)
+            if end_of_line != -1:
+                text = text[:end_of_line + 1]
+
+    elif file_type == "html":
+        # HTML files end with </html>
+        end_tag = text.rfind("</html>")
+        if end_tag != -1:
+            text = text[:end_tag + len("</html>")]
+
+    # ── Step 5: normalize line endings and final strip ────────
+    # Ensure consistent Unix line endings and no leading/trailing blank lines
+    text = text.replace('\r\n', '\n').replace('\r', '\n')
+    text = text.strip()
+
+    return text
+
+
 # ── HELPER: extract plain reply ──────────────────────────────
 
 def _extract_plain_reply(reply: str) -> str:
@@ -460,7 +625,6 @@ def _extract_plain_reply(reply: str) -> str:
 
     except json.JSONDecodeError:
         # not valid JSON — try extracting from partial JSON
-        import re
         match = re.search(
             r'"(?:question|reply|message|text)"\s*:\s*"([^"]+)"',
             stripped
@@ -661,10 +825,17 @@ async def generate_app_code(spec: dict) -> dict:
     Generates a complete, runnable application from an app spec.
 
     Produces 4 files:
-      1. backend/app.py           — FastAPI backend (Claude)
-      2. frontend/index.html      — Single-file HTML frontend (Claude)
+      1. backend/app.py           — FastAPI backend (Claude + retry)
+      2. frontend/index.html      — Single-file HTML frontend (Claude + retry)
       3. backend/requirements.txt — pip dependencies (generated directly)
-      4. README.md                — setup and run instructions (Claude)
+      4. README.md                — setup instructions (Claude + retry + fallback)
+
+    Error recovery strategy:
+      - Every Claude call uses _call_claude_with_retry() — 3 attempts max
+      - If backend fails after retries → raise immediately (core file, unrecoverable)
+      - If frontend fails after retries → raise immediately (core file, unrecoverable)
+      - If README fails after retries → use template fallback (non-critical file)
+      - requirements.txt never fails — generated directly, no Claude call
 
     Args:
         spec: validated app specification from the interview
@@ -675,27 +846,114 @@ async def generate_app_code(spec: dict) -> dict:
     app_name = spec.get("app_name", "app")
     print(f"[claude/generate] Starting generation for: {app_name}")
 
-    # ── generate the two code files via Claude ────────────────
+    # ── Core files — fail hard if these don't generate ────────
+    # Backend and frontend are the product. If either fails after
+    # all retries, there is nothing useful to return to the user.
     backend_file  = await _generate_backend(spec)
     frontend_file = await _generate_frontend(spec)
 
-    # ── generate requirements.txt directly — no Claude needed ─
+    # ── Always succeeds — no Claude call ─────────────────────
     requirements_file = _generate_requirements()
 
-    # ── generate README via Claude — tailored to this app ─────
-    readme_file = await _generate_readme(spec)
+    # ── Non-critical — fall back to template if Claude fails ──
+    # README failure should never crash the whole generation.
+    try:
+        readme_file = await _generate_readme(spec)
+    except Exception as e:
+        print(f"[claude/generate] README generation failed after retries: {e} "
+              f"— using fallback template")
+        readme_file = _generate_readme_fallback(spec)
 
     files = [backend_file, frontend_file, requirements_file, readme_file]
     print(f"[claude/generate] ✓ Generated {len(files)} files for: {app_name}")
     return {"files": files}
 
+# ── TOKEN MANAGEMENT ─────────────────────────────────────────
+
+def _estimate_complexity(spec: dict) -> str:
+    """
+    Estimates app complexity from the spec to set appropriate token limits.
+
+    Scoring:
+      - Each page adds 2 points
+      - Each feature adds 1 point
+      - Each data model adds 2 points
+      - Each field across all models adds 0.5 points
+
+    Returns:
+        "simple"  — score < 10  → small app, few routes
+        "medium"  — score 10-20 → typical CRUD app
+        "complex" — score > 20  → multi-model, many pages
+    """
+    pages    = len(spec.get("pages", []))
+    features = len(spec.get("features", []))
+    models   = spec.get("data_models", [])
+    fields   = sum(len(m.get("fields", [])) for m in models)
+
+    score = (pages * 2) + (features * 1) + (len(models) * 2) + (fields * 0.5)
+
+    if score < 10:
+        tier = "simple"
+    elif score <= 20:
+        tier = "medium"
+    else:
+        tier = "complex"
+
+    print(f"[claude/generate] Complexity: {tier} (score={score:.1f} | "
+          f"pages={pages} features={features} models={len(models)} fields={fields})")
+    return tier
+
+
+def _get_token_limits(complexity: str) -> dict:
+    """
+    Returns max_tokens for each file type based on complexity tier.
+
+    Backend needs fewer tokens than frontend — Python is more concise
+    than HTML+CSS+JS. Continuation calls always get a fixed budget
+    regardless of complexity.
+
+    Returns:
+        dict with backend, frontend, continuation keys
+    """
+    limits = {
+        "simple":  {"backend": 6000,  "frontend": 8000,  "continuation": 4000},
+        "medium":  {"backend": 8000,  "frontend": 12000, "continuation": 6000},
+        "complex": {"backend": 10000, "frontend": 16000, "continuation": 8000},
+    }
+    return limits[complexity]
+
+
+def _trim_models_for_prompt(spec: dict, max_fields_per_model: int = 8) -> str:
+    """
+    Produces a compact JSON representation of data models for the prompt.
+
+    For very complex specs, trimming each model to its most important fields
+    keeps the prompt size manageable without losing structural information.
+    Claude infers field details from names anyway.
+
+    Args:
+        spec:                 validated app specification
+        max_fields_per_model: cap on fields shown per model (default 8)
+
+    Returns:
+        compact JSON string safe to include in a prompt
+    """
+    models = spec.get("data_models", [])
+    trimmed = []
+    for model in models:
+        fields = model.get("fields", [])[:max_fields_per_model]
+        trimmed.append({"name": model["name"], "fields": fields})
+    return json.dumps(trimmed, indent=2)
 
 async def _generate_backend(spec: dict) -> dict:
     """
     Generates the FastAPI backend (backend/app.py) via Claude.
 
+    Token limit is set dynamically based on app complexity.
     Passes data models, pages, and features explicitly so Claude
     knows exactly what tables, routes, and endpoints to build.
+    If the response is truncated (no uvicorn.run block), a
+    continuation call completes it just like the frontend does.
 
     Args:
         spec: validated app specification
@@ -703,8 +961,12 @@ async def _generate_backend(spec: dict) -> dict:
     Returns:
         dict with path and content
     """
+    complexity  = _estimate_complexity(spec)
+    limits      = _get_token_limits(complexity)
+    max_tokens  = limits["backend"]
+
     lang_name   = get_language_name(spec.get("language", "en"))
-    models_json = json.dumps(spec.get("data_models", []), indent=2)
+    models_json = _trim_models_for_prompt(spec)
     pages_json  = json.dumps(spec.get("pages", []), indent=2)
     features    = "\n".join(f"  - {f}" for f in spec.get("features", []))
 
@@ -727,30 +989,64 @@ Follow the system prompt instructions exactly.
 Build every route needed to fully support all features and pages listed above.
 """
 
-    response = client.messages.create(
+    response = _call_claude_with_retry(
         model      = "claude-sonnet-4-6",
-        max_tokens = 8000,
+        max_tokens = max_tokens,
         system     = BACKEND_SYSTEM,
         messages   = [{"role": "user", "content": prompt}]
     )
 
-    content = response.content[0].text.strip()
+    raw            = response.content[0].text
+    tokens_used    = response.usage.output_tokens
+    tokens_budget  = max_tokens
+    content        = _clean_code_output(raw, "python")
 
-    # strip markdown fences if Claude added them
-    if content.startswith("```"):
-        lines   = content.split("\n")
-        content = "\n".join(lines[1:-1]) if lines[-1].strip() == "```" else "\n".join(lines[1:])
+    print(f"[claude/generate] Backend: {len(content):,} chars | "
+          f"tokens={tokens_used}/{tokens_budget} | "
+          f"starts_clean={'import' in content[:50] or 'from' in content[:50]}")
 
-    print(f"[claude/generate] Backend: {len(content):,} chars")
+    # ── Truncation check — backend files must end with uvicorn.run ──
+    # Unlike frontend (which checks for </html>), Python files have
+    # no single closing tag — we check for the uvicorn entry point.
+    is_complete = "uvicorn.run(" in content
+    if not is_complete:
+        print(f"[claude/generate] Backend truncated — requesting completion")
+
+        completion_response = _call_claude_with_retry(
+            model      = "claude-sonnet-4-6",
+            max_tokens = limits["continuation"],
+            system     = BACKEND_SYSTEM,
+            messages   = [
+                {"role": "user",      "content": prompt},
+                {"role": "assistant", "content": raw},
+                {"role": "user",      "content":
+                    "The file was cut off. Continue from exactly where you "
+                    "stopped and complete the file. End with the uvicorn.run() block."},
+            ]
+        )
+
+        continuation_raw = completion_response.content[0].text
+        continuation     = _clean_code_output(continuation_raw, "python")
+
+        # if Claude restarted from scratch, use the full regeneration
+        if "import" in continuation[:100] and len(continuation) > len(content):
+            content = continuation
+        else:
+            content = content + "\n" + continuation
+
+        print(f"[claude/generate] Backend completed after continuation | "
+              f"uvicorn={'uvicorn.run(' in content}")
+
     return {"path": "backend/app.py", "content": content}
-
 
 async def _generate_frontend(spec: dict) -> dict:
     """
     Generates the single-file HTML frontend (frontend/index.html) via Claude.
 
-    Uses a higher token limit and validates completeness.
+    Token limit is set dynamically based on app complexity.
     If the response is truncated, a continuation call completes it.
+    Smart continuation handling: if Claude regenerated from scratch,
+    use the full regeneration instead of appending.
 
     Args:
         spec: validated app specification
@@ -758,13 +1054,17 @@ async def _generate_frontend(spec: dict) -> dict:
     Returns:
         dict with path and content
     """
+    complexity  = _estimate_complexity(spec)
+    limits      = _get_token_limits(complexity)
+    max_tokens  = limits["frontend"]
+
     lang      = spec.get("language", "en")
     is_rtl    = is_rtl_language(lang)
     lang_name = get_language_name(lang)
 
     pages_json  = json.dumps(spec.get("pages", []), indent=2)
     features    = "\n".join(f"  - {f}" for f in spec.get("features", []))
-    models_json = json.dumps(spec.get("data_models", []), indent=2)
+    models_json = _trim_models_for_prompt(spec)
 
     rtl_instruction = (
         f"RTL REQUIRED: Add dir=\"rtl\" to <html>. lang=\"{lang}\". Mirror all directional elements."
@@ -794,52 +1094,51 @@ Build every page and implement every feature listed above.
 The app must be fully functional — not a mockup.
 """
 
-    response = client.messages.create(
+    response = _call_claude_with_retry(
         model      = "claude-sonnet-4-6",
-        max_tokens = 12000,
+        max_tokens = max_tokens,
         system     = FRONTEND_SYSTEM,
         messages   = [{"role": "user", "content": prompt}]
     )
 
-    content = response.content[0].text.strip()
+    raw           = response.content[0].text
+    tokens_used   = response.usage.output_tokens
+    tokens_budget = max_tokens
+    content       = _clean_code_output(raw, "html")
 
-    # strip markdown fences if present
-    if content.startswith("```"):
-        lines   = content.split("\n")
-        content = "\n".join(lines[1:-1]) if lines[-1].strip() == "```" else "\n".join(lines[1:])
-        content = content.strip()
+    print(f"[claude/generate] Frontend: {len(content):,} chars | "
+          f"tokens={tokens_used}/{tokens_budget}")
 
-    # if truncated, request continuation
+    # ── Truncation check ─────────────────────────────────────
     if not content.rstrip().endswith("</html>"):
         print(f"[claude/generate] Frontend truncated — requesting completion")
 
-        # ask Claude to complete the truncated file
-        completion_response = client.messages.create(
+        completion_response = _call_claude_with_retry(
             model      = "claude-sonnet-4-6",
-            max_tokens = 6000,
+            max_tokens = limits["continuation"],
             system     = FRONTEND_SYSTEM,
             messages   = [
                 {"role": "user",      "content": prompt},
-                {"role": "assistant", "content": content},
+                {"role": "assistant", "content": raw},
                 {"role": "user",      "content":
                     "The file was cut off. Continue from exactly where you "
                     "stopped and complete the file. End with </html>."},
             ]
-        )
+        )   
 
-        continuation = completion_response.content[0].text.strip()
+        continuation_raw = completion_response.content[0].text
+        continuation     = _clean_code_output(continuation_raw, "html")
 
-        # strip fences from continuation too
-        if continuation.startswith("```"):
-            lines        = continuation.split("\n")
-            continuation = "\n".join(lines[1:-1]) if lines[-1].strip() == "```" else "\n".join(lines[1:])
+        if continuation.lower().startswith("<!doctype"):
+            content = continuation
+        else:
+            content = content + "\n" + continuation
 
-        content = content + "\n" + continuation
         print(f"[claude/generate] Frontend completed after continuation")
 
-    print(f"[claude/generate] Frontend: {len(content):,} chars | complete={content.rstrip().endswith('</html>')}")
+    is_complete = content.rstrip().endswith("</html>")
+    print(f"[claude/generate] Frontend: {len(content):,} chars | complete={is_complete}")
     return {"path": "frontend/index.html", "content": content}
-
 
 def _generate_requirements() -> dict:
     """
@@ -858,6 +1157,63 @@ def _generate_requirements() -> dict:
     print(f"[claude/generate] requirements.txt: generated directly")
     return {"path": "backend/requirements.txt", "content": content}
 
+def _generate_readme_fallback(spec: dict) -> dict:
+    """
+    Generates a minimal README.md directly from the spec — no Claude call.
+
+    Used as a fallback when the Claude README generation call fails
+    after all retries. Produces a complete, correct README using
+    a simple template so the ZIP is never missing this file.
+
+    Args:
+        spec: validated app specification
+
+    Returns:
+        dict with path and content
+    """
+    app_name    = spec.get("app_name", "My App")
+    description = spec.get("description", "A web application.")
+    features    = spec.get("features", [])
+    pages       = spec.get("pages", [])
+
+    feature_lines = "\n".join(f"- {f}" for f in features)
+    page_lines    = "\n".join(f"- {p['name']}" for p in pages)
+
+    content = f"""# {app_name}
+
+{description}
+
+## Features
+{feature_lines}
+
+## Pages
+{page_lines}
+
+## Requirements
+- Python 3.10+
+- A modern web browser (Chrome, Firefox, Safari, Edge)
+
+## Setup & Run
+
+### 1. Start the backend
+```bash
+cd backend
+pip install -r requirements.txt
+python app.py
+```
+The backend runs on http://localhost:8001
+
+### 2. Open the frontend
+Open `frontend/index.html` in your browser.
+
+## Project Structure
+
+## Notes
+Your data is stored locally in `backend/data.db` and persists between sessions.
+"""
+
+    print(f"[claude/generate] README: generated from fallback template")
+    return {"path": "README.md", "content": content.strip()}
 
 async def _generate_readme(spec: dict) -> dict:
     """
@@ -889,20 +1245,16 @@ Make the README specific to this app — not generic.
 The features section must list every feature above.
 """
 
-    response = client.messages.create(
+    response = _call_claude_with_retry(
         model      = "claude-sonnet-4-6",
         max_tokens = 1500,
         system     = README_SYSTEM,
         messages   = [{"role": "user", "content": prompt}]
     )
 
-    content = response.content[0].text.strip()
+    raw     = response.content[0].text
+    content = _clean_code_output(raw, "markdown")
 
-    # strip markdown fences if Claude wrapped the output
-    if content.startswith("```"):
-        lines   = content.split("\n")
-        content = "\n".join(lines[1:-1]) if lines[-1].strip() == "```" else "\n".join(lines[1:])
-        content = content.strip()
-
-    print(f"[claude/generate] README: {len(content):,} chars")
+    print(f"[claude/generate] README: {len(content):,} chars | "
+          f"starts_clean={content.startswith('#')}")
     return {"path": "README.md", "content": content}

@@ -145,8 +145,8 @@ async def _transcribe_deepgram(audio_bytes: bytes, language: str) -> dict | None
         "language":     language,       # explicit — no detect_language
         "smart_format": "true",
         "punctuate":    "true",
-        "encoding":     "opus",
-        "sample_rate":  "48000",
+        # "encoding":     "opus",
+        # "sample_rate":  "48000",
     }
 
     headers = {

@@ -224,7 +224,15 @@ async def start_interview(
         raise
     except Exception as e:
         traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(e))
+        # extract a clean message from Anthropic API errors
+        msg = str(e)
+        if "401" in msg or "authentication_error" in msg:
+            msg = "AI service authentication failed. Please check your API key."
+        elif "429" in msg:
+            msg = "AI service is rate limited. Please try again in a moment."
+        elif "529" in msg or "overloaded" in msg:
+            msg = "AI service is temporarily overloaded. Please try again."
+        raise HTTPException(status_code=500, detail=msg)
 
 
 @router.post("/start-text")
@@ -273,7 +281,15 @@ async def start_interview_text(data: TextInputRequest):
         raise
     except Exception as e:
         traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(e))
+        # extract a clean message from Anthropic API errors
+        msg = str(e)
+        if "401" in msg or "authentication_error" in msg:
+            msg = "AI service authentication failed. Please check your API key."
+        elif "429" in msg:
+            msg = "AI service is rate limited. Please try again in a moment."
+        elif "529" in msg or "overloaded" in msg:
+            msg = "AI service is temporarily overloaded. Please try again."
+        raise HTTPException(status_code=500, detail=msg)
 
 
 @router.post("/continue/{session_id}")
@@ -332,7 +348,15 @@ async def continue_interview(
         raise
     except Exception as e:
         traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(e))
+        # extract a clean message from Anthropic API errors
+        msg = str(e)
+        if "401" in msg or "authentication_error" in msg:
+            msg = "AI service authentication failed. Please check your API key."
+        elif "429" in msg:
+            msg = "AI service is rate limited. Please try again in a moment."
+        elif "529" in msg or "overloaded" in msg:
+            msg = "AI service is temporarily overloaded. Please try again."
+        raise HTTPException(status_code=500, detail=msg)
 
 
 @router.post("/continue-text/{session_id}")
@@ -384,7 +408,15 @@ async def continue_interview_text(
         raise
     except Exception as e:
         traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(e))
+        # extract a clean message from Anthropic API errors
+        msg = str(e)
+        if "401" in msg or "authentication_error" in msg:
+            msg = "AI service authentication failed. Please check your API key."
+        elif "429" in msg:
+            msg = "AI service is rate limited. Please try again in a moment."
+        elif "529" in msg or "overloaded" in msg:
+            msg = "AI service is temporarily overloaded. Please try again."
+        raise HTTPException(status_code=500, detail=msg)
 
 
 @router.post("/generate/{session_id}")
